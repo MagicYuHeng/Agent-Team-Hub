@@ -46,6 +46,86 @@ def valid_uuid(value):
         return None
 
 
+CLAUDE_IDLE_STOP_REASONS = frozenset({'end_turn', 'max_tokens', 'stop_sequence', 'refusal'})
+CLAUDE_IDLE_SYSTEM_SUBTYPES = frozenset({'stop_hook_summary', 'turn_duration'})
+CLAUDE_SKIP_TYPES = frozenset({
+    'last-prompt', 'custom-title', 'agent-name', 'atis-latch',
+    'file-history-delta', 'file-history-snapshot', 'attachment',
+    'api-request-blob', 'queue-operation', 'progress',
+})
+
+
+def locate_claude_session(session_id, claude_home=None):
+    """Locate the local Claude Code JSONL transcript for a session_id, if present."""
+    sid = valid_uuid(session_id)
+    if not sid:
+        return None
+    try:
+        base = Path(claude_home) if claude_home else (
+            Path(os.environ['CLAUDE_CONFIG_DIR']) if os.environ.get('CLAUDE_CONFIG_DIR') else Path.home() / '.claude'
+        )
+        root = (base / 'projects').resolve()
+    except (OSError, RuntimeError):
+        return None
+    if not root.is_dir():
+        return None
+    target_name = f'{sid}.jsonl'
+    try:
+        for path in root.glob(f'*/{target_name}'):
+            resolved = path.resolve()
+            if resolved.is_file() and resolved.is_relative_to(root):
+                return resolved
+    except OSError:
+        return None
+    return None
+
+
+def claude_session_state(session_path, tail_bytes=65536, stale_busy_seconds=120.0, idle_settle_seconds=0.6):
+    """Inspect the tail of a Claude Code session JSONL file.
+
+    Returns 'busy' while a turn is actively running (or still settling right after end_turn),
+    'idle' when the latest turn has cleanly ended, or 'unknown' when unavailable.
+    """
+    if not session_path:
+        return 'unknown'
+    path = Path(session_path)
+    try:
+        st = path.stat()
+        size = st.st_size
+        age = max(0.0, time.time() - st.st_mtime)
+        with path.open('rb') as stream:
+            if size > tail_bytes:
+                stream.seek(size - tail_bytes)
+                stream.readline()  # discard partial first line
+            lines = stream.readlines()
+    except OSError:
+        return 'unknown'
+    for raw in reversed(lines):
+        if not raw.endswith(b'\n'):
+            continue
+        try:
+            rec = json.loads(raw)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(rec, dict) or rec.get('isSidechain') is True:
+            continue
+        rtype = rec.get('type')
+        if rtype in CLAUDE_SKIP_TYPES:
+            continue
+        if rtype == 'system':
+            if rec.get('subtype') in CLAUDE_IDLE_SYSTEM_SUBTYPES:
+                return 'busy' if age < idle_settle_seconds else 'idle'
+            continue
+        if rtype == 'assistant':
+            msg = rec.get('message') if isinstance(rec.get('message'), dict) else {}
+            if msg.get('stop_reason') in CLAUDE_IDLE_STOP_REASONS:
+                return 'busy' if age < idle_settle_seconds else 'idle'
+            return 'idle' if age >= stale_busy_seconds else 'busy'
+        if rtype in ('api-request', 'user'):
+            return 'idle' if age >= stale_busy_seconds else 'busy'
+    return 'unknown'
+
+
 def write_inbox(address, token, message_id, prompt):
     frames = [
         {'type': 'auth', 'token': token},
@@ -75,6 +155,17 @@ class DesktopMember:
         self.runner_started = False
         self.recover_started = False
         self.deliver_after = 0.0
+        self._session_path = None
+        self._deferred_msg_id = None
+
+    def is_session_busy(self):
+        if not self.session_id:
+            return False
+        if self._session_path is None or not Path(self._session_path).is_file():
+            self._session_path = locate_claude_session(self.session_id)
+        if not self._session_path:
+            return False
+        return claude_session_state(self._session_path) == 'busy'
 
     def has_inbox(self):
         return bool(self.address.lower().startswith('\\\\.\\pipe\\') and self.pipe_token)
@@ -245,11 +336,19 @@ class DesktopMember:
     def receive_peer(self, delivery):
         if delivery is None:
             self.pending_receipt = None
+            self._deferred_msg_id = None
             return
         receipt = {'id': delivery['id'], 'revision': delivery['revision']}
         if self.pending_receipt and self.pending_receipt['id'] == receipt['id']:
             receipt = self.pending_receipt
         else:
+            if self.is_session_busy():
+                if self._deferred_msg_id != delivery['id']:
+                    self._deferred_msg_id = delivery['id']
+                    trace('peer_deferred_busy', session=(self.session_id or '')[:8], member=self.name,
+                          msg_id=delivery['id'], instance=self.instance[:8])
+                return
+            self._deferred_msg_id = None
             write_inbox(self.address, self.pipe_token, delivery['id'], delivery['prompt'])
             trace('peer_written', session=(self.session_id or '')[:8], member=self.name,
                   msg_id=delivery['id'], instance=self.instance[:8])
@@ -271,6 +370,8 @@ class DesktopMember:
             self.captain_message = message | {'reference': reference}
         try:
             if not already_written:
+                if self.is_session_busy():
+                    return
                 prompt = f"【来自 {message['from']}】\n{message['result']}"
                 write_inbox(self.address, self.pipe_token, message['message_id'], prompt)
         except OSError:

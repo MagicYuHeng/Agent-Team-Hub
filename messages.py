@@ -3,12 +3,19 @@
 import sqlite3
 import uuid
 
+from cross_groups import parse_stable_address, stable_address
 from teams import Conflict
 
 VALID_DELIVERY_MODES = ('auto', 'queue', 'steer')
 
 
-def render_message(sender, body, changed=False):
+def render_message(sender, body, changed=False, sender_team=None, group_name=None, reply_address=None):
+    if group_name:
+        origin = f'{sender_team} / {sender}' if sender_team else sender
+        header = f'【跨队讨论组：{group_name}｜来自 {origin}】\n'
+        if reply_address:
+            header += f'（回复请点名发送至：{reply_address}）\n'
+        return header + '\n' + body
     return f'【来自 {sender}】\n' + ('当前团队组织有变化\n\n' if changed else '') + body
 
 
@@ -35,27 +42,102 @@ class Messages:
             cols = {row['name'] for row in db.execute('PRAGMA table_info(team_messages)')}
             if 'mode' not in cols:
                 db.execute("ALTER TABLE team_messages ADD COLUMN mode TEXT NOT NULL DEFAULT 'auto'")
+            if 'sender_team_id' not in cols:
+                db.execute('ALTER TABLE team_messages ADD COLUMN sender_team_id INTEGER')
+            if 'group_id' not in cols:
+                db.execute('ALTER TABLE team_messages ADD COLUMN group_id INTEGER')
+            if 'sender_team_name' not in cols:
+                db.execute('ALTER TABLE team_messages ADD COLUMN sender_team_name TEXT')
+            if 'group_name' not in cols:
+                db.execute('ALTER TABLE team_messages ADD COLUMN group_name TEXT')
+            if 'request_to' not in cols:
+                db.execute('ALTER TABLE team_messages ADD COLUMN request_to TEXT')
+            db.execute(
+                'CREATE INDEX IF NOT EXISTS group_messages_idx ON team_messages(group_id) WHERE group_id IS NOT NULL'
+            )
 
     def send(self, team_id, sender, recipient_name, body, request_id=None, mode='auto'):
         delivery_mode = normalize_mode(mode)
+        raw_to = (recipient_name or '').strip()
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            sender_row = db.execute("""SELECT COALESCE(r.alias,r.member) FROM roster r
-                                       JOIN teams t ON r.team_id=t.id
+            sender_row = db.execute("""SELECT COALESCE(r.alias,r.member) AS name, t.name AS team_name
+                                       FROM roster r JOIN teams t ON r.team_id=t.id
                                        WHERE t.archived=0 AND r.team_id=? AND r.member=?""",
                                     (team_id, sender)).fetchone()
-            recipient = self.store.teams.lookup(db, team_id, recipient_name)
-            if not sender_row or not recipient:
+            if not sender_row:
                 raise Conflict('请使用当前 Team 的成员名。')
+            # Idempotency check BEFORE name resolution so renames/revocations never create duplicates or false conflicts.
+            if request_id:
+                prev = db.execute(
+                    """SELECT team_id, sender, sender_team_id, recipient, body, mode, group_id, request_to
+                       FROM team_messages WHERE id=?""",
+                    (request_id,),
+                ).fetchone()
+                if prev is not None:
+                    prev_sender_team = prev['sender_team_id'] if prev['sender_team_id'] is not None else prev['team_id']
+                    same_target = (
+                        (prev['request_to'] is not None and prev['request_to'].casefold() == raw_to.casefold())
+                        or (prev['team_id'] == team_id and self.store.teams.lookup(db, team_id, raw_to) == prev['recipient'])
+                    )
+                    if (
+                        prev['sender'] == sender
+                        and prev_sender_team == team_id
+                        and prev['body'] == body
+                        and prev['mode'] == delivery_mode
+                        and same_target
+                    ):
+                        return {'status': 'queued', 'task_id': request_id}
+                    raise Conflict('消息重试与原请求内容不一致。')
+
+            target_team_id = team_id
+            sender_team_id = None
+            sender_team_name = None
+            group_id = None
+            group_name = None
+            recipient = None
+
+            if parse_stable_address(raw_to) is not None:
+                resolved = self.store.cross_groups.resolve_cross_recipient(db, team_id, sender, raw_to)
+                if resolved['intra_team']:
+                    recipient = resolved['member']
+                else:
+                    target_team_id = resolved['team_id']
+                    recipient = resolved['member']
+                    sender_team_id = team_id
+                    sender_team_name = sender_row['team_name']
+                    group_id = resolved['group_id']
+                    group_name = resolved['group_name']
+            else:
+                # Preserve exact literal intra-team names (including names containing '/') first.
+                recipient = self.store.teams.lookup(db, team_id, raw_to)
+                if not recipient:
+                    resolved = self.store.cross_groups.resolve_cross_recipient(db, team_id, sender, raw_to)
+                    if resolved:
+                        target_team_id = resolved['team_id']
+                        recipient = resolved['member']
+                        sender_team_id = team_id
+                        sender_team_name = sender_row['team_name']
+                        group_id = resolved['group_id']
+                        group_name = resolved['group_name']
+            if not recipient:
+                raise Conflict('请使用当前 Team 或同一跨队讨论组中的成员名/稳定地址。')
             message_id = request_id or str(uuid.uuid4())
             try:
-                db.execute('''INSERT INTO team_messages(id,team_id,sender,sender_name,recipient,body,mode)
-                              VALUES (?,?,?,?,?,?,?)''',
-                           (message_id, team_id, sender, sender_row[0], recipient, body, delivery_mode))
+                db.execute(
+                    '''INSERT INTO team_messages
+                       (id,team_id,sender,sender_name,recipient,body,mode,
+                        sender_team_id,group_id,sender_team_name,group_name,request_to)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    (message_id, target_team_id, sender, sender_row['name'], recipient, body, delivery_mode,
+                     sender_team_id, group_id, sender_team_name, group_name, raw_to),
+                )
             except sqlite3.IntegrityError:
-                previous = db.execute('SELECT team_id,sender,recipient,body FROM team_messages WHERE id=?',
-                                      (message_id,)).fetchone()
-                if tuple(previous) != (team_id, sender, recipient, body):
+                previous = db.execute(
+                    'SELECT team_id,sender,recipient,body,mode FROM team_messages WHERE id=?',
+                    (message_id,),
+                ).fetchone()
+                if tuple(previous) != (target_team_id, sender, recipient, body, delivery_mode):
                     raise Conflict('消息重试与原请求内容不一致。')
         return {'status': 'queued', 'task_id': message_id}
 
@@ -71,26 +153,61 @@ class Messages:
             placeholders = ','.join('?' for _ in modes)
             mode_sql = f' AND m.mode IN ({placeholders})'
             params.extend(modes)
-        row = db.execute(f"""
-            SELECT m.id,m.body,m.mode,COALESCE(s.alias,m.sender_name) AS sender_name,t.revision,r.seen_revision
-            FROM team_messages m JOIN teams t ON t.id=m.team_id
-            JOIN roster r ON r.team_id=m.team_id AND r.member=m.recipient
-            JOIN member_controls c ON c.name=m.recipient
-            LEFT JOIN roster s ON s.team_id=m.team_id AND s.member=m.sender
-            WHERE m.team_id=? AND m.recipient=? AND m.delivered IS NULL AND t.archived=0
-            AND c.paused=0{mode_sql}
-            ORDER BY m.rowid LIMIT 1
-        """, params).fetchone()
-        if not row:
-            return None
-        return {
-            'id': row['id'],
-            'revision': row['revision'],
-            'mode': row['mode'],
-            'body': row['body'],
-            'sender_name': row['sender_name'],
-            'prompt': render_message(row['sender_name'], row['body'], row['revision'] > row['seen_revision']),
-        }
+        while True:
+            row = db.execute(f"""
+                SELECT m.id,m.body,m.mode,m.sender,m.sender_team_id,m.group_id,
+                       COALESCE(s.alias,m.sender_name) AS sender_name,
+                       COALESCE(m.sender_team_name, st.name) AS sender_team_name,
+                       COALESCE(m.group_name, cg.name) AS group_name,
+                       t.revision,r.seen_revision
+                FROM team_messages m JOIN teams t ON t.id=m.team_id
+                JOIN roster r ON r.team_id=m.team_id AND r.member=m.recipient
+                JOIN member_controls c ON c.name=m.recipient
+                LEFT JOIN roster s ON s.team_id=COALESCE(m.sender_team_id, m.team_id) AND s.member=m.sender
+                LEFT JOIN teams st ON st.id=m.sender_team_id
+                LEFT JOIN cross_groups cg ON cg.id=m.group_id
+                WHERE m.team_id=? AND m.recipient=? AND m.delivered IS NULL AND t.archived=0
+                AND c.paused=0{mode_sql}
+                ORDER BY m.rowid LIMIT 1
+            """, params).fetchone()
+            if not row:
+                return None
+            is_cross = row['group_id'] is not None
+            if is_cross:
+                from cross_groups import CrossGroups
+                authorized = CrossGroups.has_active_group_delivery_auth(
+                    db, row['group_id'], row['sender_team_id'], row['sender'], team_id, member,
+                )
+                if not authorized:
+                    db.execute(
+                        "UPDATE team_messages SET delivered='canceled' WHERE id=? AND delivered IS NULL",
+                        (row['id'],),
+                    )
+                    continue
+                reply_addr = (
+                    stable_address(row['sender_team_id'], row['sender'])
+                    if row['sender'] != 'operator' and row['sender_team_id'] is not None
+                    else None
+                )
+                prompt = render_message(
+                    row['sender_name'],
+                    row['body'],
+                    changed=False,
+                    sender_team=row['sender_team_name'],
+                    group_name=row['group_name'],
+                    reply_address=reply_addr,
+                )
+            else:
+                prompt = render_message(row['sender_name'], row['body'], row['revision'] > row['seen_revision'])
+            return {
+                'id': row['id'],
+                'revision': row['revision'],
+                'mode': row['mode'],
+                'body': row['body'],
+                'sender_name': row['sender_name'],
+                'group_id': row['group_id'],
+                'prompt': prompt,
+            }
 
     def received(self, team_id, member, message_id, revision, state='accepted'):
         with self.store.connect() as db:
@@ -104,19 +221,24 @@ class Messages:
                             WHERE id=? AND team_id=? AND recipient=?
                             AND (delivered IS NULL OR delivered IN ('submitting','cancel_requested'))
                             AND ?<=(SELECT revision FROM teams WHERE id=?)
-                            RETURNING id""", (state, message_id, team_id, member, revision, team_id)).fetchone()
+                            RETURNING id, group_id""", (state, message_id, team_id, member, revision, team_id)).fetchone()
         if row and state in ('accepted', 'delivered'):
             db.execute('UPDATE team_messages SET notice_revision=? WHERE id=?', (revision, message_id))
-            db.execute("""UPDATE roster SET seen_revision=MAX(seen_revision,?) WHERE team_id=? AND member=?""",
-                       (revision, team_id, member))
+            if row['group_id'] is None:
+                db.execute("""UPDATE roster SET seen_revision=MAX(seen_revision,?) WHERE team_id=? AND member=?""",
+                           (revision, team_id, member))
         return row is not None or db.execute("""SELECT 1 FROM team_messages WHERE id=? AND team_id=?
                             AND recipient=? AND delivered=?""", (message_id, team_id, member, state)).fetchone() is not None
 
     def claim_codex_hook(self, team_id, member):
         """Atomically reserve the next non-queue-only pending message for Codex PostToolUse/Stop Hook handoff."""
+        return self.claim_hook_handoff(team_id, member, modes=('auto', 'steer'))
+
+    def claim_hook_handoff(self, team_id, member, modes=None):
+        """Atomically reserve the next pending message as 'submitting' for Hook handoff."""
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            delivery = self.next_in_connection(db, team_id, member, modes=('auto', 'steer'))
+            delivery = self.next_in_connection(db, team_id, member, modes=modes)
             if not delivery:
                 return None
             db.execute("UPDATE team_messages SET delivered='submitting' WHERE id=? AND delivered IS NULL",
@@ -124,7 +246,7 @@ class Messages:
             return delivery
 
     def finalize_codex_hook(self, team_id, member, message_id, revision, state='accepted'):
-        """Finalize a Codex Hook inbox handoff after HTTP response transmission."""
+        """Finalize a Hook inbox handoff after HTTP response transmission."""
         if state not in ('accepted', 'unconfirmed'):
             raise ValueError('Invalid hook finalization state.')
         with self.store.connect() as db:
@@ -212,20 +334,45 @@ class Messages:
                 return {'canceled': False, 'cancel_requested': True, 'status': 'cancel_requested', 'id': message_id}
             raise Conflict('仅可取消尚未送达的消息。')
 
-    def send_operator(self, team_id, recipient_name, body, mode='auto'):
+    def send_operator(self, team_id, recipient_name, body, mode='auto', group_id=None):
         delivery_mode = normalize_mode(mode)
+        raw_to = (recipient_name or '').strip()
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            team = self.store.teams.get(db, team_id)
+            parsed = parse_stable_address(raw_to)
+            target_team_id = parsed[0] if parsed else team_id
+            team = self.store.teams.get(db, target_team_id)
             if not team:
                 raise Conflict('该 Team 不可用。')
-            recipient = self.store.teams.lookup(db, team_id, recipient_name)
+            if parsed:
+                row = db.execute(
+                    'SELECT member FROM roster WHERE team_id=? AND member=?',
+                    (target_team_id, parsed[1]),
+                ).fetchone()
+                recipient = row['member'] if row else None
+            else:
+                recipient = self.store.teams.lookup(db, target_team_id, raw_to)
             if not recipient:
-                raise Conflict('请选择当前 Team 中的成员。')
+                raise Conflict('请选择有效的收件成员。')
+            group_name = None
+            if group_id is not None:
+                if type(group_id) is not int:
+                    raise ValueError('讨论组标识无效。')
+                group = self.store.cross_groups.get(db, group_id)
+                if not group:
+                    raise Conflict('该跨队讨论组不可用。')
+                if not db.execute(
+                    'SELECT 1 FROM cross_group_members WHERE group_id=? AND team_id=? AND member=?',
+                    (group_id, target_team_id, recipient),
+                ).fetchone():
+                    raise Conflict('该成员未被勾选加入此跨队讨论组。')
+                group_name = group['name']
             message_id = str(uuid.uuid4())
             db.execute(
-                '''INSERT INTO team_messages(id,team_id,sender,sender_name,recipient,body,mode)
-                   VALUES (?,?,?,?,?,?,?)''',
-                (message_id, team_id, 'operator', '管理台（操作者）', recipient, body, delivery_mode),
+                '''INSERT INTO team_messages
+                   (id,team_id,sender,sender_name,recipient,body,mode,group_id,group_name,request_to)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)''',
+                (message_id, target_team_id, 'operator', '管理台（操作者）', recipient, body,
+                 delivery_mode, group_id, group_name, raw_to),
             )
         return {'status': 'queued', 'id': message_id}

@@ -1,19 +1,18 @@
 import {
-  STATE_KEY,
   api,
   applyTheme,
   byId,
+  currentGroup,
   currentTeam,
   el,
   handleError,
   initTheme,
   isPeerTeam,
-  lockConsole,
-  readLaunchToken,
+  loadLastView,
+  saveLastView,
   session,
   setConnection,
-  setSelectOptions,
-  setUnlocked,
+  stripLegacyHash,
   syncIndicators,
   toast,
 } from './modules/core.js';
@@ -42,25 +41,151 @@ import {
   selectAlertDoc,
   setActiveDocWorktree,
 } from './modules/docs_studio.js';
+import {
+  initSwitcherEvents,
+  updateSwitcherData,
+} from './modules/switcher.js';
+import {
+  initCrossGroupsEvents,
+  openCreateGroupDialog,
+  renderGroupMembers,
+  renderGroupMessages,
+  renderGroupSummary,
+} from './modules/cross_groups.js';
 
 let newTeamMode = 'structured';
 
+stripLegacyHash();
 initTheme();
 
-function switchTab(name) {
+function switchTab(name, persist = true) {
   const team = currentTeam();
   const target = (team && isPeerTeam(team) && (name === 'docs' || name === 'workspace')) ? 'members' : name;
   session.activeTab = target;
   for (const btn of document.querySelectorAll('#main-tabs [role="tab"]')) {
     btn.setAttribute('aria-selected', String(btn.dataset.tab === target));
   }
-  for (const panel of document.querySelectorAll('.tab-panel')) {
+  for (const panel of document.querySelectorAll('#workspace-shell .tab-panel')) {
     panel.hidden = panel.id !== `panel-${target}`;
   }
-  requestAnimationFrame(syncIndicators);
-  if (target === 'docs' && team && !isPeerTeam(team)) {
-    loadDocsStudio();
+  if (persist) saveLastView();
+  if (team) {
+    renderVisibleTeamTab(team, false);
   }
+  requestAnimationFrame(syncIndicators);
+}
+
+function switchGroupTab(name, persist = true) {
+  const target = name === 'group-messages' ? 'group-messages' : 'group-members';
+  session.groupTab = target;
+  for (const btn of document.querySelectorAll('#group-tabs [role="tab"]')) {
+    btn.setAttribute('aria-selected', String(btn.dataset.groupTab === target));
+  }
+  for (const panel of document.querySelectorAll('#group-shell .tab-panel')) {
+    panel.hidden = panel.id !== `panel-${target}`;
+  }
+  if (persist) saveLastView();
+  const grp = currentGroup();
+  if (grp) {
+    if (target === 'group-members') renderGroupMembers(grp);
+    else renderGroupMessages(grp);
+  }
+  requestAnimationFrame(syncIndicators);
+}
+
+function renderVisibleTeamTab(team, forceInputs) {
+  const tab = session.activeTab;
+  if (tab === 'members') {
+    renderMembers(team);
+    session.dirtyTabs.delete('members');
+  } else if (tab === 'workspace' && !isPeerTeam(team)) {
+    const shouldForce = Boolean(forceInputs || session.forceWorkspaceReset);
+    renderWorkspace(team, shouldForce);
+    if (shouldForce) session.forceWorkspaceReset = false;
+    session.dirtyTabs.delete('workspace');
+  } else if (tab === 'messages') {
+    renderMessages(team);
+    session.dirtyTabs.delete('messages');
+  } else if (tab === 'docs' && !isPeerTeam(team)) {
+    if (forceInputs || session.dirtyTabs.has('docs') || !hasAgentsOverview()) {
+      setActiveDocWorktree('');
+      loadDocsStudio();
+    } else {
+      renderLeftRail(team);
+    }
+    session.dirtyTabs.delete('docs');
+  }
+}
+
+function selectView(kind, id, desiredTab = null) {
+  const changed = session.viewKind !== kind || (kind === 'group' ? session.selectedGroupId !== id : session.selectedTeamId !== id);
+  session.viewKind = kind;
+  if (kind === 'group') {
+    session.selectedGroupId = id;
+    if (desiredTab) session.groupTab = desiredTab;
+  } else {
+    session.selectedTeamId = id;
+    if (desiredTab) session.activeTab = desiredTab;
+  }
+  if (changed) {
+    resetMessageMemberFilter();
+    resetDocsOverview();
+    resetGitIdentityDirty();
+    session.forceWorkspaceReset = true;
+    session.dirtyTabs = new Set(['members', 'docs', 'workspace', 'messages', 'group-members', 'group-messages']);
+  }
+  saveLastView();
+  if (session.snapshot) render(session.snapshot, true);
+}
+
+function resolveInitialOrValidSelection(teams, groups) {
+  if (!session.initializedView) {
+    session.initializedView = true;
+    const saved = loadLastView();
+    if (saved) {
+      if (saved.kind === 'group' && groups.some(g => g.id === saved.id)) {
+        session.viewKind = 'group';
+        session.selectedGroupId = saved.id;
+        session.groupTab = saved.tab;
+        return;
+      }
+      if (saved.kind === 'team' && teams.some(t => t.id === saved.id)) {
+        session.viewKind = 'team';
+        session.selectedTeamId = saved.id;
+        session.activeTab = saved.tab;
+        return;
+      }
+    }
+  }
+
+  if (session.viewKind === 'group') {
+    if (groups.some(g => g.id === session.selectedGroupId)) return;
+    if (groups.length) {
+      session.selectedGroupId = groups[0].id;
+      return;
+    }
+    if (teams.length) {
+      session.viewKind = 'team';
+      session.selectedTeamId = teams[0].id;
+      return;
+    }
+    session.selectedGroupId = null;
+    session.selectedTeamId = null;
+    return;
+  }
+
+  if (teams.some(t => t.id === session.selectedTeamId)) return;
+  if (teams.length) {
+    session.selectedTeamId = teams[0].id;
+    return;
+  }
+  if (groups.length) {
+    session.viewKind = 'group';
+    session.selectedGroupId = groups[0].id;
+    return;
+  }
+  session.selectedTeamId = null;
+  session.selectedGroupId = null;
 }
 
 function renderExternalAlerts(alerts) {
@@ -84,10 +209,8 @@ function renderExternalAlerts(alerts) {
     const btn = el('button', 'alert-jump', `${label} →`);
     btn.type = 'button';
     btn.addEventListener('click', () => {
-      session.selectedTeamId = a.team_id;
       selectAlertDoc(a.doc_key, a.target || '');
-      if (session.snapshot) render(session.snapshot, true);
-      switchTab('docs');
+      selectView('team', a.team_id, 'docs');
       loadDocsStudio();
     });
     items.append(btn);
@@ -98,65 +221,80 @@ function renderExternalAlerts(alerts) {
 function render(data, forceInputs = false) {
   session.snapshot = data;
   renderExternalAlerts(data.alerts || []);
-  const teams = data.teams || [];
-  const prevId = session.selectedTeamId;
-  if (!teams.some(t => t.id === session.selectedTeamId)) {
-    session.selectedTeamId = teams[0]?.id ?? null;
-  }
-  const teamChanged = prevId !== session.selectedTeamId;
 
-  byId('empty-state').hidden = teams.length > 0;
-  byId('workspace-shell').hidden = teams.length === 0;
-  byId('team-choice').hidden = teams.length === 0;
-  byId('header-metrics').hidden = teams.length === 0;
-  setSelectOptions(
-    byId('team-choice'),
-    teams.map(t => [t.id, isPeerTeam(t) ? `${t.name} · 平级` : t.name]),
-    session.selectedTeamId,
-  );
+  const teams = data.teams || [];
+  const groups = data.cross_groups || [];
+  const prevKind = session.viewKind;
+  const prevId = prevKind === 'group' ? session.selectedGroupId : session.selectedTeamId;
+
+  resolveInitialOrValidSelection(teams, groups);
+
+  const curId = session.viewKind === 'group' ? session.selectedGroupId : session.selectedTeamId;
+  const selectionChanged = prevKind !== session.viewKind || prevId !== curId;
+  if (selectionChanged) {
+    saveLastView();
+    resetGitIdentityDirty();
+    session.forceWorkspaceReset = true;
+    session.dirtyTabs = new Set(['members', 'docs', 'workspace', 'messages', 'group-members', 'group-messages']);
+  }
+
+  const hasAny = teams.length > 0 || groups.length > 0;
+  byId('empty-state').hidden = hasAny;
+  byId('workspace-shell').hidden = !hasAny || session.viewKind !== 'team';
+  byId('group-shell').hidden = !hasAny || session.viewKind !== 'group';
+  byId('header-metrics').hidden = !hasAny;
+
+  updateSwitcherData();
+  updateBindingLiveHint(data);
+
+  if (!hasAny) return;
+
+  if (session.viewKind === 'group') {
+    const grp = currentGroup();
+    if (!grp) return;
+    renderGroupSummary(grp);
+    switchGroupTab(session.groupTab, false);
+    return;
+  }
 
   const team = currentTeam();
   if (!team) return;
-  if (teamChanged) resetGitIdentityDirty();
   renderSummary(team);
   if (isPeerTeam(team) && (session.activeTab === 'docs' || session.activeTab === 'workspace')) {
-    switchTab('members');
+    session.activeTab = 'members';
+    saveLastView();
   }
-  renderMembers(team);
+  for (const btn of document.querySelectorAll('#main-tabs [role="tab"]')) {
+    btn.setAttribute('aria-selected', String(btn.dataset.tab === session.activeTab));
+  }
+  for (const panel of document.querySelectorAll('#workspace-shell .tab-panel')) {
+    panel.hidden = panel.id !== `panel-${session.activeTab}`;
+  }
+  session.dirtyTabs.add('members');
+  session.dirtyTabs.add('messages');
   if (!isPeerTeam(team)) {
-    renderWorkspace(team, forceInputs || teamChanged);
+    session.dirtyTabs.add('workspace');
+    if (selectionChanged) session.dirtyTabs.add('docs');
   }
-  renderMessages(team);
-  updateBindingLiveHint(team);
-  if (!isPeerTeam(team)) {
-    if (session.activeTab === 'docs' && (teamChanged || !hasAgentsOverview())) {
-      setActiveDocWorktree('');
-      loadDocsStudio();
-    } else if (session.activeTab === 'docs') {
-      renderLeftRail(team);
-    }
-  }
+  renderVisibleTeamTab(team, forceInputs || selectionChanged);
   requestAnimationFrame(syncIndicators);
 }
 
 async function refresh(forceInputs = false) {
-  if (!session.token) return;
   const seq = ++session.pollSeq;
   try {
-    const data = await api('/control');
+    const path = forceInputs ? '/control?force=1' : '/control';
+    const data = await api(path);
     if (seq !== session.pollSeq) return;
-    sessionStorage.setItem(STATE_KEY, session.token);
-    byId('auth-error').textContent = '';
-    setUnlocked(true);
     setConnection(true);
     render(data, forceInputs);
   } catch (err) {
     if (seq !== session.pollSeq) return;
-    setConnection(false);
-    if (session.unlocked && err.unauthorized) {
-      lockConsole(err.message);
-    } else if (!session.unlocked) {
-      byId('auth-error').textContent = err.unauthorized ? err.message : '连不上本机 Hub，请确认服务已启动';
+    if (err.unauthorized) {
+      session.memoryBearerToken = '';
+      setConnection(false, err.message, true);
+    } else {
+      setConnection(false, '连不上本机 Hub，请确认服务已启动', false);
     }
   }
 }
@@ -172,7 +310,7 @@ function setNewTeamMode(mode) {
     : '绑定单一工作区，支持角色分工、Hook 注入与规范文档管理。';
   byId('new-team-workspace-field').hidden = peer;
   byId('new-team-workspace').required = !peer;
-  byId('new-team-name').placeholder = peer ? '跨项目联调群' : 'my-project-team';
+  byId('new-team-name').placeholder = '';
 }
 
 function openCreateTeamDialog(initialMode = 'structured') {
@@ -186,15 +324,30 @@ function openCreateTeamDialog(initialMode = 'structured') {
 async function runArchiveCurrentTeam(btn) {
   const team = currentTeam();
   if (!team) return;
-  if (!confirm(`确认移除 Team「${team.name}」？`)) return;
+  const hasHooks = Boolean(!isPeerTeam(team) && team.hooks?.deployed);
+  const promptMsg = hasHooks
+    ? `确认移除 Team「${team.name}」？\n系统将先预检可归档状态、撤销当前工作区的 Hook 配置，再归档此 Team。`
+    : `确认移除 Team「${team.name}」？`;
+  if (!confirm(promptMsg)) return;
   btn.disabled = true;
+  let hooksRemoved = false;
   try {
+    await api('/control/team', { action: 'archive_check', team_id: team.id });
+    if (hasHooks) {
+      await api('/control/project', { team_id: team.id, action: 'remove' });
+      hooksRemoved = true;
+    }
     await api('/control/team', { action: 'archive', team_id: team.id });
     resetDocsOverview();
     await refresh(true);
     toast(`已移除 ${team.name}`, 'warn');
   } catch (err) {
-    handleError(err);
+    if (hooksRemoved) {
+      toast(`已撤销工作区 Hook，但归档被阻塞（${err.message}）。可稍后重试移除，或在「工作区」页重新部署 Hook。`, 'err');
+    } else {
+      handleError(err);
+    }
+    await refresh(true);
   } finally {
     btn.disabled = false;
   }
@@ -208,23 +361,22 @@ function bindGlobalEvents() {
 
   window.addEventListener('resize', () => requestAnimationFrame(syncIndicators));
 
-  byId('auth').addEventListener('submit', event => {
+  byId('offline-retry-btn').addEventListener('click', () => refresh(true));
+  byId('bearer-fallback-form').addEventListener('submit', event => {
     event.preventDefault();
-    session.token = byId('token').value.trim();
-    refresh(true).then(() => { if (session.unlocked) byId('token').value = ''; });
-  });
-
-  byId('lock').addEventListener('click', () => lockConsole());
-
-  byId('team-choice').addEventListener('change', event => {
-    session.selectedTeamId = Number(event.target.value);
-    resetMessageMemberFilter();
-    resetDocsOverview();
-    if (session.snapshot) render(session.snapshot, true);
+    const input = byId('bearer-fallback-input');
+    const tok = input.value.trim();
+    if (!tok) return;
+    session.memoryBearerToken = tok;
+    input.value = '';
+    refresh(true);
   });
 
   for (const tabBtn of document.querySelectorAll('#main-tabs [role="tab"]')) {
-    tabBtn.addEventListener('click', () => switchTab(tabBtn.dataset.tab));
+    tabBtn.addEventListener('click', () => switchTab(tabBtn.dataset.tab, true));
+  }
+  for (const tabBtn of document.querySelectorAll('#group-tabs [role="tab"]')) {
+    tabBtn.addEventListener('click', () => switchGroupTab(tabBtn.dataset.groupTab, true));
   }
 
   for (const closeBtn of document.querySelectorAll('[data-close-dialog]')) {
@@ -238,6 +390,7 @@ function bindGlobalEvents() {
   byId('open-create-team').addEventListener('click', () => openCreateTeamDialog('structured'));
   byId('empty-create-structured').addEventListener('click', () => openCreateTeamDialog('structured'));
   byId('empty-create-peer').addEventListener('click', () => openCreateTeamDialog('peer'));
+  byId('empty-create-group').addEventListener('click', () => openCreateGroupDialog(null));
 
   byId('create-team-form').addEventListener('submit', async event => {
     event.preventDefault();
@@ -254,9 +407,8 @@ function bindGlobalEvents() {
         payload.workspace = byId('new-team-workspace').value;
       }
       const reply = await api('/control/team', payload);
-      session.selectedTeamId = reply.team_id;
-      resetDocsOverview();
       byId('create-team-dialog').close();
+      selectView('team', reply.team_id, 'members');
       await refresh(true);
       toast(newTeamMode === 'peer' ? '无分工 Team 已创建' : '分工 Team 已创建');
     } catch (err) {
@@ -269,20 +421,33 @@ function bindGlobalEvents() {
   byId('archive-team').addEventListener('click', e => runArchiveCurrentTeam(e.currentTarget));
   byId('peer-archive-team').addEventListener('click', e => runArchiveCurrentTeam(e.currentTarget));
 
-  window.addEventListener('hashchange', () => {
-    const launch = readLaunchToken();
-    if (launch) {
-      session.token = launch;
-      refresh(true);
-    }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refresh(false);
   });
 }
 
 bindGlobalEvents();
-initMembersEvents({ refresh });
+initSwitcherEvents({
+  onSelect: (kind, id) => selectView(kind, id),
+  onCreateTeam: () => openCreateTeamDialog('structured'),
+  onCreateGroup: () => openCreateGroupDialog(null),
+});
+initMembersEvents({
+  refresh,
+  onSelectGroup: groupId => selectView('group', groupId, 'group-members'),
+});
 initMessagesEvents({ refresh });
 initWorkspaceEvents({ refresh, onWorkspaceChanged: resetDocsOverview });
 initDocsStudioEvents({ refresh });
+initCrossGroupsEvents({
+  refresh,
+  onSelectGroup: groupId => selectView('group', groupId, 'group-members'),
+  onArchived: () => {
+    saveLastView();
+  },
+});
 
-if (session.token) refresh(true);
-setInterval(() => { if (session.unlocked) refresh(false); }, 3500);
+refresh(true);
+setInterval(() => {
+  if (!document.hidden) refresh(false);
+}, 3500);

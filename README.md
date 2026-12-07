@@ -116,9 +116,9 @@ $env:TEAM_HUB_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(32)
 python hub.py --workspace .\fixtures
 ```
 
-> 如使用自定义端口（例如 `--port 58800` 或 `-Port 58800`），请确保各客户端 MCP / Hook 配置与打开管理台时使用同一端口。
+> 如使用自定义端口（例如 `--port 58800` 或 `-Port 58800`），请确保各客户端 MCP / Hook 配置与打开管理台时使用同一端口。在 Windows 上，Team Hub 为 Claude / Codex / ACP 注册的 MCP 服务以及 Claude / Antigravity Hook 默认优先使用与运行解释器同目录的 `pythonw.exe` 无窗口入口（缺失时自动回退 `python.exe`，也可设置 `TEAM_HUB_NO_PYTHONW=1` 强制回退）；`hub.py`、`wait-inbox` 与 Codex Hook 保持使用控制台 `python.exe`。
 
-启动后访问 `http://127.0.0.1:58767/manage`，粘贴 `TEAM_HUB_TOKEN` 解锁（或直接运行 `Open-Console` 脚本自动带令牌解锁），按首启引导创建第一个 Team。
+启动后直接访问 `http://127.0.0.1:58767/manage`（或运行 `Open-Console` 脚本）即可进入管理台，按首启引导创建第一个 Team 或跨队讨论组；如部署在共享主机或代理环境，可通过 `--bearer-only`（或 `TEAM_HUB_CONSOLE_AUTH=bearer`）要求管理台也校验 `TEAM_HUB_TOKEN`。
 
 ---
 

@@ -4,7 +4,41 @@ from codex_native import locate_thread
 from docs_store import detect_git_identity, inspect_worktree_ai
 from server.global_access import configure_global_access
 from server.http_utils import required_text
-from teams import Conflict, team_mode
+from teams import Conflict, is_non_structured, team_mode
+
+
+def _handle_cross_group(handler, body):
+    server = handler.server
+    store = server.store
+    action = body.get('action')
+    cg = store.cross_groups
+    with server.members_lock:
+        if action == 'create':
+            return cg.create(body.get('name'), body.get('note', ''))
+        if action == 'rename':
+            return cg.rename(body.get('group_id'), body.get('name'), body.get('note'))
+        if action == 'archive':
+            result = cg.archive(body.get('group_id'))
+            server.clear_detached_sessions(result.pop('detached_members', ()), result.pop('detached_threads', ()))
+            return result
+        if action == 'add_team':
+            return cg.add_team(body.get('group_id'), body.get('team_id'), body.get('members'))
+        if action == 'remove_team':
+            result = cg.remove_team(body.get('group_id'), body.get('team_id'))
+            server.clear_detached_sessions(result.pop('detached_members', ()), result.pop('detached_threads', ()))
+            return result
+        if action == 'toggle_member':
+            return cg.toggle_member(
+                body.get('group_id'), body.get('team_id'), body.get('member'), body.get('selected'),
+            )
+        if action == 'set_members':
+            return cg.set_members(
+                body.get('group_id'), body.get('team_id'), body.get('members'),
+                expected_revision=body.get('expected_revision'),
+            )
+        if action == 'add_solo_member':
+            return cg.add_solo_member(body.get('group_id'), body.get('name'), body.get('product'))
+    raise ValueError('未知跨队讨论组操作。')
 
 
 def handle_control_doc(handler, body):
@@ -13,8 +47,8 @@ def handle_control_doc(handler, body):
         raise ValueError('请选择 Team。')
     with handler.server.store.connect() as db:
         doc_team = handler.server.store.teams.get(db, team_id)
-    if doc_team and team_mode(doc_team) == 'peer':
-        raise Conflict('无分工 Team 不管理工作区规范文档。')
+    if doc_team and is_non_structured(doc_team):
+        raise Conflict('无分工或单人 Team 不管理工作区规范文档。')
     action = body.get('action')
     docs = handler.server.store.docs
     if action == 'get':
@@ -113,21 +147,79 @@ def handle_control_post(handler):
         handler.respond(200 if found else 404, {'updated': found})
         return True
     if path == '/control/team':
-        with server.members_lock:
-            body = handler.read_json()
-            result = store.teams.edit(body.get('action'), body)
+        body = handler.read_json()
+        action = body.get('action')
+        # Strict global lock order: workspace_lock -> members_lock (prevents deploy/archive/workspace races).
+        if action in ('workspace', 'archive', 'archive_check'):
+            with server.workspace_lock:
+                with server.members_lock:
+                    result = store.teams.edit(action, body)
+                    detached_members = result.pop('detached_members', ()) if isinstance(result, dict) else ()
+                    detached_threads = result.pop('detached_threads', ()) if isinstance(result, dict) else ()
+                    server.clear_detached_sessions(detached_members, detached_threads)
+        else:
+            with server.members_lock:
+                result = store.teams.edit(action, body)
+                detached_members = result.pop('detached_members', ()) if isinstance(result, dict) else ()
+                detached_threads = result.pop('detached_threads', ()) if isinstance(result, dict) else ()
+                server.clear_detached_sessions(detached_members, detached_threads)
+        if action in ('create', 'workspace', 'archive', 'rename'):
+            store.invalidate_team_cache(body.get('team_id'))
+        handler.respond(200, result)
+        return True
+    if path == '/control/cross-group':
+        body = handler.read_json()
+        result = _handle_cross_group(handler, body)
         handler.respond(200, result)
         return True
     if path == '/control/project':
         body = handler.read_json()
-        with server.members_lock:
+        with server.workspace_lock:
             result = store.projects.change(body.get('team_id'), body.get('action'), server.server_port)
+        store.invalidate_team_cache(body.get('team_id'))
         handler.respond(200, result)
         return True
     if path == '/control/global-access':
         body = handler.read_json()
-        with server.members_lock:
-            result = configure_global_access(body.get('action'), server.server_port)
+        action = body.get('action')
+        with server.workspace_lock:
+            if action == 'remove':
+                # Force-restore all 5 project Codex hook events before removing user-level global hooks;
+                # never rely on deleting observation rows as control flow (in-flight global hooks can re-write them).
+                with store.connect() as db:
+                    deployed_rows = db.execute(
+                        """SELECT d.team_id, t.name FROM project_deployments d
+                           JOIN teams t ON t.id=d.team_id
+                           WHERE t.archived=0 AND COALESCE(t.mode,'structured')='structured'""",
+                    ).fetchall()
+                failures = []
+                for row in deployed_rows:
+                    try:
+                        store.projects.change(
+                            row['team_id'], 'sync', server.server_port,
+                            force_project_codex_hooks=True,
+                        )
+                    except (Conflict, OSError, ValueError) as exc:
+                        failures.append({
+                            'team_id': row['team_id'],
+                            'name': row['name'],
+                            'error': str(exc),
+                        })
+                if failures:
+                    summary = '；'.join(f"{item['name']}（{item['error']}）" for item in failures)
+                    handler.respond(409, {
+                        'error': '恢复项目级 Codex Hook 失败，已中止移除全局接入：' + summary,
+                        'failed_teams': failures,
+                        'retryable': True,
+                    })
+                    return True
+            result = configure_global_access(action, server.server_port)
+            if action == 'remove':
+                with store.connect() as db:
+                    db.execute("DELETE FROM project_hook_events WHERE team_id=0 AND product='codex_global'")
+                    db.commit()
+        store.invalidate_global_access_cache()
+        store.invalidate_team_cache()
         handler.respond(200, result)
         return True
     if path == '/control/worktrees':
@@ -135,11 +227,13 @@ def handle_control_post(handler):
         team_id = body.get('team_id')
         if type(team_id) is not int:
             raise ValueError('请选择 Team。')
+        force = body.get('force') is True
         with store.connect() as db:
             team = store.teams.get(db, team_id)
             if not team:
                 raise Conflict('该 Team 不可用。')
-            worktrees = store.projects.worktree_status(db, team)
+            raw_wt = store.get_cached_worktrees(team_id, team['workspace'] or '', force_refresh=force)
+            worktrees = store.projects.worktree_status(db, team, worktrees=raw_wt)
         handler.respond(200, {'worktrees': worktrees})
         return True
     if path == '/control/worktree-ai':
@@ -166,11 +260,14 @@ def handle_control_post(handler):
     if path == '/control/message/send':
         body = handler.read_json()
         team_id = body.get('team_id')
-        if type(team_id) is not int:
+        group_id = body.get('group_id')
+        if team_id is not None and type(team_id) is not int:
+            raise ValueError('请选择 Team。')
+        if team_id is None and group_id is None:
             raise ValueError('请选择 Team。')
         result = store.messages.send_operator(
-            team_id, required_text(body, 'to', 48), required_text(body, 'text', 12000),
-            mode=body.get('mode', 'auto'),
+            team_id, required_text(body, 'to', 120), required_text(body, 'text', 12000),
+            mode=body.get('mode', 'auto'), group_id=group_id,
         )
         handler.respond(202, result)
         return True
@@ -186,7 +283,11 @@ def handle_control_post(handler):
         return True
     if path == '/control/doc':
         body = handler.read_json()
-        handler.respond(200, handle_control_doc(handler, body))
+        result = handle_control_doc(handler, body)
+        if body.get('action') in ('save', 'reset', 'rollback', 'accept_external', 'save_shared',
+                                  'batch_remove', 'batch_replace', 'batch_append'):
+            store.invalidate_team_cache(body.get('team_id'))
+        handler.respond(200, result)
         return True
     if path == '/control/antigravity':
         body = handler.read_json()

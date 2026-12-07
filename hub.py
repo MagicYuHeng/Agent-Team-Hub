@@ -8,6 +8,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from claude_worker import ClaudeWorker, WorkerError
 from codex_native import CodexRunner, rollout_turn_state
@@ -31,6 +32,8 @@ CONSOLE_FILES = {
     '/manage/console.css': ('console.css', 'text/css'),
     '/manage/console.js': ('console.js', 'text/javascript'),
     '/manage/modules/core.js': ('modules/core.js', 'text/javascript'),
+    '/manage/modules/switcher.js': ('modules/switcher.js', 'text/javascript'),
+    '/manage/modules/cross_groups.js': ('modules/cross_groups.js', 'text/javascript'),
     '/manage/modules/members.js': ('modules/members.js', 'text/javascript'),
     '/manage/modules/messages.js': ('modules/messages.js', 'text/javascript'),
     '/manage/modules/workspace.js': ('modules/workspace.js', 'text/javascript'),
@@ -50,7 +53,9 @@ class TaskRunner:
         while not self.stop.is_set():
             task = self.store.claim()
             if task is None:
-                self.stop.wait(0.2)
+                if not self.store.has_legacy_claude_tasks():
+                    break
+                self.stop.wait(5.0)
                 continue
             task_id = task['task_id']
             instruction = task['instruction']
@@ -64,23 +69,51 @@ class TaskRunner:
 
     def close(self):
         self.stop.set()
-        self.worker.close()
-        self.thread.join()
+        if self.worker is not None:
+            self.worker.close()
+        if self.thread.is_alive():
+            self.thread.join()
 
 
 class HubServer(ThreadingHTTPServer):
     allow_reuse_address = False
 
-    def __init__(self, address, store, token):
+    def __init__(self, address, store, token, bearer_only=False):
         self.store = store
         self.token = f'Bearer {token}'.encode('ascii')
+        self.bearer_only = bool(bearer_only)
         self.members = {}
         self.members_lock = threading.Lock()
+        self.workspace_lock = threading.Lock()
         self.tool_tickets = {}
         self.antigravity_proofs = {}
         self.codex_hook_sessions = {}
         self.codex_active_turns = {}
+        self.codex_mcp_last_seen = 0.0
         super().__init__(address, HubHandler)
+
+    def clear_detached_sessions(self, members=(), threads=()):
+        member_set = set(members or ())
+        thread_set = set(threads or ())
+        for m in member_set:
+            self.members.pop(m, None)
+        if member_set or thread_set:
+            self.tool_tickets = {
+                k: v for k, v in self.tool_tickets.items()
+                if v[0] not in member_set and v[3] not in thread_set
+            }
+        for tid in thread_set:
+            self.codex_active_turns.pop(tid, None)
+            self.codex_hook_sessions.pop(tid, None)
+
+    def note_codex_mcp_heartbeat(self):
+        self.codex_mcp_last_seen = time.monotonic()
+
+    def codex_liveness(self):
+        now = time.monotonic()
+        mcp_alive = self.codex_mcp_last_seen > 0.0 and (now - self.codex_mcp_last_seen) <= 35.0
+        active_threads = {tid for tid, exp in self.codex_active_turns.items() if exp > now}
+        return {'mcp_alive': mcp_alive, 'active_threads': active_threads}
 
     def note_codex_hook(self, session_id, event, stop_active=False):
         if not isinstance(session_id, str) or not session_id:
@@ -135,6 +168,13 @@ class HubHandler(BaseHTTPRequestHandler):
         pass
 
     def respond(self, status, body):
+        if status == 401 and getattr(self, 'command', None) == 'POST':
+            try:
+                cl = int(self.headers.get('Content-Length', '0'))
+                if 0 < cl <= 4096:
+                    self.rfile.read(cl)
+            except (ValueError, OSError):
+                pass
         payload = json.dumps(body, ensure_ascii=False).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
@@ -150,6 +190,59 @@ class HubHandler(BaseHTTPRequestHandler):
         self.respond(401, {'error': 'A valid Hub bearer token is required.'})
         return False
 
+    def authorize_console(self, method):
+        supplied = self.headers.get('Authorization', '').encode('utf-8')
+        if hmac.compare_digest(supplied, self.server.token):
+            return True
+        if self.server.bearer_only:
+            self.respond(401, {'error': 'A valid Hub bearer token is required.'})
+            return False
+        if not self.path.startswith('/') or self.path.startswith('//'):
+            self.respond(401, {'error': 'Invalid console request target.'})
+            return False
+        if any(k.lower().startswith('x-forwarded-') for k in self.headers.keys()):
+            self.respond(401, {'error': 'Forwarded proxy requests require Bearer authentication.'})
+            return False
+        hosts = self.headers.get_all('Host') or []
+        if len(hosts) != 1:
+            self.respond(401, {'error': 'A single loopback Host header is required.'})
+            return False
+        host = hosts[0].strip().lower()
+        port = self.server.server_port
+        if host not in (f'127.0.0.1:{port}', f'localhost:{port}'):
+            self.respond(401, {'error': 'Console access is restricted to direct loopback.'})
+            return False
+        console_hdrs = self.headers.get_all('X-Team-Hub-Console') or []
+        if len(console_hdrs) != 1 or console_hdrs[0].strip() != '1':
+            self.respond(401, {'error': 'Console same-origin header or Hub bearer token is required.'})
+            return False
+        expected_origin = f'http://{host}'
+        origins = self.headers.get_all('Origin') or []
+        if len(origins) > 1:
+            self.respond(401, {'error': 'Multiple Origin headers are not permitted.'})
+            return False
+        if origins:
+            origin = origins[0].strip().lower()
+            if origin == 'null' or origin != expected_origin:
+                self.respond(401, {'error': 'Cross-origin console requests are rejected.'})
+                return False
+        elif method == 'POST':
+            self.respond(401, {'error': 'Console POST requests require a matching same-origin Origin header.'})
+            return False
+        fetch_sites = self.headers.get_all('Sec-Fetch-Site') or []
+        if len(fetch_sites) > 1:
+            self.respond(401, {'error': 'Multiple Sec-Fetch-Site headers are not permitted.'})
+            return False
+        if fetch_sites and fetch_sites[0].strip().lower() != 'same-origin':
+            self.respond(401, {'error': 'Cross-site console requests are rejected.'})
+            return False
+        if method == 'POST':
+            ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if ctype != 'application/json':
+                self.respond(401, {'error': 'Console POST requests must send application/json.'})
+                return False
+        return True
+
     def read_json(self):
         size = int(self.headers.get('Content-Length', '0'))
         if not 0 < size <= 64 * 1024:
@@ -160,28 +253,43 @@ class HubHandler(BaseHTTPRequestHandler):
         return body
 
     def do_GET(self):
-        if self.path == '/health':
+        parsed = urlsplit(self.path)
+        route = parsed.path
+        if route == '/health':
             self.respond(200, {'status': 'ok'})
-        elif self.path in CONSOLE_FILES:
-            self.serve_console()
+        elif route in CONSOLE_FILES:
+            self.serve_console(route)
+        elif route == '/control':
+            if not self.authorize_console('GET'):
+                return
+            query = parse_qs(parsed.query)
+            force_refresh = '1' in query.get('force', [])
+            with self.server.members_lock:
+                self.server.expire_members()
+                bindings_snapshot = dict(self.server.members)
+                codex_snapshot = self.server.codex_liveness()
+            state = self.server.store.console_state(
+                bindings_snapshot, self.server.server_port,
+                codex_status=codex_snapshot, force_refresh=force_refresh,
+            )
+            self.respond(200, state)
         elif self.authorize():
-            if self.path == '/inbox':
+            if route == '/inbox':
                 self.respond(200, {'message': None})
-            elif self.path == '/control':
-                with self.server.members_lock:
-                    self.server.expire_members()
-                    state = self.server.store.console_state(self.server.members, self.server.server_port)
-                self.respond(200, state)
             else:
                 self.respond(404, {'error': 'Unknown endpoint.'})
 
     def do_POST(self):
-        if not self.authorize():
+        is_control = self.path.startswith('/control/')
+        if is_control:
+            if not self.authorize_console('POST'):
+                return
+        elif not self.authorize():
             return
         try:
             if self.path in ('/tasks', '/inbox/ack'):
                 self.respond(410, {'error': '请在当前原会话重新绑定 Team Hub。'})
-            elif handle_control_post(self):
+            elif is_control and handle_control_post(self):
                 return
             elif self.path.startswith('/antigravity/'):
                 self.antigravity_request()
@@ -200,8 +308,8 @@ class HubHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError, OSError) as error:
             self.respond(400, {'error': str(error)})
 
-    def serve_console(self):
-        filename, content_type = CONSOLE_FILES[self.path]
+    def serve_console(self, route=None):
+        filename, content_type = CONSOLE_FILES[route or self.path]
         path = REPO_ROOT / 'console' / filename
         content = path.read_bytes()
         self.send_response(200)
@@ -235,23 +343,33 @@ class HubHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description='Run the local Antigravity to Claude team Hub.')
-    parser.add_argument('--workspace', required=True, type=Path)
+    parser.add_argument('--workspace', type=Path, default=None)
     parser.add_argument('--port', type=int, default=58767)
     parser.add_argument('--database', type=Path, default=Path('.team-hub/team.db'))
+    parser.add_argument('--bearer-only', action='store_true',
+                        help='Require Bearer token on /control console routes even on loopback.')
     args = parser.parse_args()
     token = os.environ.get('TEAM_HUB_TOKEN', '')
     if len(token) < 32 or not all(33 <= ord(char) <= 126 for char in token):
         parser.error('Set TEAM_HUB_TOKEN to at least 32 printable ASCII characters without spaces.')
-    if not args.workspace.is_dir():
-        parser.error('--workspace must point to an existing directory.')
+    if args.workspace is not None:
+        if not args.workspace.is_dir():
+            parser.error('--workspace must point to an existing directory.')
+        worker_workspace = args.workspace.resolve()
+    else:
+        default_fixtures = REPO_ROOT / 'fixtures'
+        worker_workspace = default_fixtures.resolve() if default_fixtures.is_dir() else None
+    bearer_only = bool(args.bearer_only or os.environ.get('TEAM_HUB_CONSOLE_AUTH', '').strip().lower() == 'bearer')
     args.database.parent.mkdir(parents=True, exist_ok=True)
     store = TaskStore(args.database)
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
-    with HubServer(('127.0.0.1', args.port), store, token) as server:
+    with HubServer(('127.0.0.1', args.port), store, token, bearer_only=bearer_only) as server:
         store.recover()
-        runner = TaskRunner(store, ClaudeWorker(args.workspace.resolve()))
+        runner = None
+        if store.has_legacy_claude_tasks() and worker_workspace is not None:
+            runner = TaskRunner(store, ClaudeWorker(worker_workspace))
+            runner.thread.start()
         codex_runner = CodexRunner(store, server.members_lock, server=server)
-        runner.thread.start()
         codex_runner.thread.start()
         logging.info('Team Hub listening at http://127.0.0.1:%s', server.server_port)
         try:
@@ -260,7 +378,8 @@ def main():
             pass
         finally:
             codex_runner.close()
-            runner.close()
+            if runner is not None:
+                runner.close()
 
 
 if __name__ == '__main__':

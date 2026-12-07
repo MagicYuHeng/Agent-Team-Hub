@@ -14,11 +14,13 @@ import {
 let aiPreviewTeamId = null;
 let aiPreviewWorktree = '';
 let gitIdentityDirty = false;
+let workspacePathDirty = false;
 let refreshFn = () => Promise.resolve();
 let onWorkspaceReset = () => {};
 
 export function resetGitIdentityDirty() {
   gitIdentityDirty = false;
+  workspacePathDirty = false;
 }
 
 function switchAiTab(tab) {
@@ -90,8 +92,9 @@ async function openAiPreview(team, worktree) {
 }
 
 export function renderWorkspace(team, forceInputs = false) {
-  if (forceInputs || document.activeElement !== byId('workspace-input')) {
-    byId('workspace-input').value = team.workspace || '';
+  const wsInput = byId('workspace-input');
+  if ((forceInputs && !workspacePathDirty) || (!workspacePathDirty && document.activeElement !== wsInput)) {
+    wsInput.value = team.workspace || '';
   }
   const hasSavedGit = Boolean(team.git_author_name && team.git_author_email);
   const currentGitEl = byId('git-identity-current');
@@ -227,6 +230,7 @@ export function initWorkspaceEvents({ refresh, onWorkspaceChanged }) {
     aiTab.addEventListener('click', () => switchAiTab(aiTab.dataset.aiTab));
   }
 
+  byId('workspace-input').addEventListener('input', () => { workspacePathDirty = true; });
   byId('workspace-path-form').addEventListener('submit', async event => {
     event.preventDefault();
     const team = currentTeam();
@@ -236,6 +240,7 @@ export function initWorkspaceEvents({ refresh, onWorkspaceChanged }) {
     byId('workspace-error').textContent = '';
     try {
       await api('/control/team', currentWorkspacePayload(team));
+      workspacePathDirty = false;
       onWorkspaceReset();
       await refreshFn(true);
       flashButtonDone(btn, '✓ 已保存');

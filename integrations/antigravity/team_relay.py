@@ -1,7 +1,46 @@
 """Scoped tools added to the installed Aux Relay MCP server."""
 
 import json
+import threading
 import uuid
+
+
+_CLI_HB_LOCK = threading.Lock()
+_CLI_HB_ROUTES = set()
+_CLI_HB_STARTED = False
+_CLI_HB_HTTP = None
+
+
+def _ensure_cli_heartbeat(route, hub_http_json, interval=15.0):
+    global _CLI_HB_STARTED, _CLI_HB_HTTP
+    if not isinstance(route, str) or not route.strip():
+        return
+    clean = route.strip()
+    with _CLI_HB_LOCK:
+        _CLI_HB_ROUTES.add(clean)
+        _CLI_HB_HTTP = hub_http_json
+        if _CLI_HB_STARTED:
+            return
+        _CLI_HB_STARTED = True
+
+    def _beat():
+        stop = threading.Event()
+        while not stop.wait(interval):
+            with _CLI_HB_LOCK:
+                routes = list(_CLI_HB_ROUTES)
+                sender = _CLI_HB_HTTP
+            if not routes or sender is None:
+                continue
+            for item in routes:
+                try:
+                    status, resp = sender('POST', '/agy-cli/heartbeat', {'route': item}, timeout=2.0)
+                    if 200 <= status < 300 and isinstance(resp, dict) and resp.get('bound') is False:
+                        with _CLI_HB_LOCK:
+                            _CLI_HB_ROUTES.discard(item)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_beat, name='team-hub-agy-cli-heartbeat', daemon=True).start()
 
 
 def tool(name, description, props, required, app_only=False):
@@ -26,9 +65,9 @@ TOOLS = [
          ['route'], ['route']),
     tool('team_whoami', '查看当前原会话绑定的实时成员名、分工、版本与负责工作树。',
          ['route'], ['route']),
-    tool('team_cli_bind', '在 AGY CLI 原会话中用管理台生成的 10 位配对码绑定 Team Hub。调用成功后会返回 route 与 wait_command，请立即在后台执行 wait_command 启动静默收件监听（不要设置周期提醒超时），后续仅在收到队友消息被唤醒并回复后重新挂起该监听。',
+    tool('team_cli_bind', '在 AGY CLI 原会话中用管理台生成的 10 位配对码绑定 Team Hub。调用成功后会返回 route 与 wait_command，请立即用 IsDaemon=true（不要设置 NotificationTimeoutSeconds）在后台执行 wait_command 启动静默收件监听；后续每次被队友消息唤醒时，先在第一步立即用 IsDaemon=true 重新挂起该监听，再处理消息。',
          ['code', 'label'], ['code']),
-    tool('team_cli_restore', '当用户说「恢复收件」「继续收件」「恢复 Team」「重连」或在 AGY CLI 重启/--resume 后调用：自动按当前会话 ID 恢复 Team Hub 绑定，拿到返回的 wait_command 后请立即在后台运行它以恢复静默收件唤醒（不要设置周期提醒超时，无需再向用户要配对码）。',
+    tool('team_cli_restore', '当用户说「恢复收件」「继续收件」「恢复 Team」「重连」或在 AGY CLI 重启/--resume 后调用：自动按当前会话 ID 恢复 Team Hub 绑定，拿到返回的 wait_command 后请立即用 IsDaemon=true（不要设置 NotificationTimeoutSeconds）在后台运行它以恢复静默收件唤醒（无需再向用户要配对码）。',
          [], []),
     tool('team_cli_poll', '在 AGY CLI 原会话中手动拉取并确认一条待送达的队友消息（方案 C 兜底）。',
          ['route'], ['route']),
@@ -84,6 +123,8 @@ def handle(name, args, request_id, hub_http_json, respond, meta=None):
         if not 200 <= status < 300:
             respond(request_id, response.get('error', 'Team Hub 请求失败。'), response, is_error=True)
             return True
+        if isinstance(response, dict) and response.get('route') and (name == 'team_cli_bind' or response.get('bound')):
+            _ensure_cli_heartbeat(response['route'], hub_http_json)
         respond(request_id, json.dumps(response, ensure_ascii=False), response)
         return True
 

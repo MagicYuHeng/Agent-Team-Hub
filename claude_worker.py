@@ -75,6 +75,7 @@ class ClaudeWorker:
             command, cwd=self.workspace, env=claude_environment(), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             encoding='utf-8', errors='replace',
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
         threading.Thread(target=self._read_results, args=(self.process,), daemon=True).start()
 

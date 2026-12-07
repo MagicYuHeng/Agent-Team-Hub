@@ -16,8 +16,10 @@ import {
 } from './core.js';
 
 let editingMemberId = null;
+let editingTeamCtx = null;
 let bindingCtx = null;
 let refreshFn = () => Promise.resolve();
+let onJumpToGroup = () => {};
 
 export function renderSummary(team) {
   const peer = isPeerTeam(team);
@@ -42,7 +44,9 @@ export function renderSummary(team) {
   const online = members.filter(m => m.online).length;
   const worktrees = team.worktrees || [];
   const synced = worktrees.filter(w => w.up_to_date).length;
-  const pending = (team.activity || []).filter(a => isPendingStatus(a.status)).length;
+  const pending = typeof team.pending_count === 'number'
+    ? team.pending_count
+    : (team.activity || []).filter(a => isPendingStatus(a.status)).length;
   const docAlerts = (team.external_alerts || []).length;
 
   byId('stat-online').textContent = `${online}/${members.length}`;
@@ -67,18 +71,19 @@ export function renderGlobalAccessPanel(team) {
   const ga = session.snapshot?.global_access || {};
   const bar = byId('global-access-bar');
   const items = [
-    ['Antigravity 插件', Boolean(ga.antigravity_plugin)],
-    ['Claude 全局 MCP', Boolean(ga.claude_mcp)],
-    ['Codex 全局 MCP', Boolean(ga.codex_mcp)],
-    ['Codex 验票钩子', Boolean(ga.codex_ticket_hook)],
-    ['Codex 同轮引导钩子', Boolean(ga.codex_steer_hook)],
+    ['Antigravity 插件', Boolean(ga.antigravity_plugin), false],
+    ['Claude 全局 MCP', Boolean(ga.claude_mcp), Boolean(ga.claude_mcp && ga.claude_mcp_preferred === false)],
+    ['Codex 全局 MCP', Boolean(ga.codex_mcp), Boolean(ga.codex_mcp && ga.codex_mcp_preferred === false)],
+    ['Codex 验票钩子', Boolean(ga.codex_ticket_hook), false],
+    ['Codex 同轮引导钩子', Boolean(ga.codex_steer_hook), false],
   ];
-  bar.replaceChildren(...items.map(([label, ok]) => {
+  bar.replaceChildren(...items.map(([label, ok, legacy]) => {
     const chip = el('span', 'hook-chip');
-    chip.append(el('span', ok ? 'dot dot-ok' : 'dot dot-warn'), el('span', '', `${label} · ${ok ? '就绪' : '未配置'}`));
+    const stateText = ok ? (legacy ? '就绪（旧入口）' : '就绪') : '未配置';
+    chip.append(el('span', ok ? 'dot dot-ok' : 'dot dot-warn'), el('span', '', `${label} · ${stateText}`));
     return chip;
   }));
-  const anyConfigured = Boolean(ga.claude_mcp || ga.codex_mcp || ga.codex_ticket_hook || ga.codex_steer_hook);
+  const anyConfigured = Boolean(ga.any_configured || ga.claude_mcp || ga.codex_mcp || ga.codex_ticket_hook || ga.codex_steer_hook);
   byId('install-global-access').textContent = ga.ready ? '重新同步全局接入' : '配置全局接入';
   byId('remove-global-access').hidden = !anyConfigured;
 }
@@ -99,23 +104,31 @@ function populateWorktreeChoices(team, currentValue = '') {
 
 export function openMemberDialog(team, slot = null) {
   const peer = isPeerTeam(team);
+  const isSolo = (team?.mode || '') === 'solo';
   editingMemberId = slot ? slot.member : null;
+  editingTeamCtx = team;
   byId('member-dialog-title').textContent = slot ? `编辑 · ${slot.name}` : '新增成员';
   byId('save-member-btn').textContent = slot ? '保存' : '创建';
-  byId('delete-member-btn').hidden = !slot;
+  byId('delete-member-btn').hidden = !slot || isSolo;
+  const isBound = Boolean(slot && (slot.codex_bound || slot.window_bound || slot.desktop_bound || slot.acp_bound || slot.cli_bound));
+  const unbindBtn = byId('unbind-member-btn');
+  if (unbindBtn) unbindBtn.hidden = !slot || !isBound;
   byId('member-form-error').textContent = '';
 
   byId('m-role-model-row').hidden = peer;
   byId('m-worktree-field').hidden = peer;
   byId('m-role').required = !peer;
   byId('m-responsibility').required = !peer;
-  byId('m-responsibility-label').innerHTML = peer
-    ? '备注（可选）'
-    : '职责 <span class="req">*</span>';
+  const respLabel = byId('m-responsibility-label');
+  if (peer) {
+    respLabel.textContent = '备注（可选）';
+  } else {
+    respLabel.replaceChildren(document.createTextNode('职责 '), el('span', 'req', '*'));
+  }
   byId('m-responsibility').placeholder = peer
     ? '例如：所在项目名或当前联调侧重点（可选）'
     : '简述负责模块或范围';
-  byId('m-name').placeholder = peer ? '前端项目 / 后端服务' : 'Captain / next-worker';
+  byId('m-name').placeholder = '';
 
   byId('m-name').value = slot?.name || '';
   byId('m-product').value = slot?.product || '';
@@ -191,9 +204,23 @@ export function openBindDialog(team, slot) {
   byId('binding-dialog').showModal();
 }
 
-export function updateBindingLiveHint(team) {
+export function updateBindingLiveHint(snapshot) {
   if (!bindingCtx || !byId('binding-dialog').open) return;
-  const slot = (team.members || []).find(m => m.member === bindingCtx.member);
+  let slot = null;
+  for (const t of snapshot?.teams || []) {
+    if (t.id === bindingCtx.teamId) {
+      slot = (t.members || []).find(m => m.member === bindingCtx.member);
+      break;
+    }
+  }
+  if (!slot) {
+    for (const s of snapshot?.solo_teams || []) {
+      if (s.team_id === bindingCtx.teamId) {
+        slot = (s.members || []).find(m => m.member === bindingCtx.member);
+        break;
+      }
+    }
+  }
   if (!slot) return;
   const live = byId('binding-live-state');
   const connected = slot.codex_bound || slot.online || slot.window_bound || slot.desktop_bound || slot.acp_bound || slot.cli_bound;
@@ -227,6 +254,13 @@ export function renderMembers(team) {
     );
     if (!peer) {
       top.append(el('span', 'muted-label', `v${slot.role_revision || 1}`));
+    }
+    for (const grp of slot.cross_groups || []) {
+      const chip = el('button', 'tag-soft tag-group tag-link', `跨队：${grp.name}`);
+      chip.type = 'button';
+      chip.title = `跳转到跨队讨论组「${grp.name}」`;
+      chip.addEventListener('click', () => onJumpToGroup(grp.id));
+      top.append(chip);
     }
 
     const metaParts = peer
@@ -311,8 +345,9 @@ async function runGlobalAccessAction(btn, action, doneMsg) {
   }
 }
 
-export function initMembersEvents({ refresh }) {
+export function initMembersEvents({ refresh, onSelectGroup = () => {} }) {
   refreshFn = refresh;
+  onJumpToGroup = onSelectGroup;
 
   for (const openAdd of [byId('open-new-member'), byId('empty-new-member')]) {
     openAdd.addEventListener('click', () => {
@@ -322,7 +357,7 @@ export function initMembersEvents({ refresh }) {
   }
 
   byId('m-product').addEventListener('change', event => {
-    const team = currentTeam();
+    const team = editingTeamCtx || currentTeam();
     if (!team || isPeerTeam(team) || editingMemberId) return;
     const p = event.target.value;
     if (p && team.roles?.[p]) byId('m-role').value = team.roles[p];
@@ -330,7 +365,7 @@ export function initMembersEvents({ refresh }) {
 
   byId('member-form').addEventListener('submit', async event => {
     event.preventDefault();
-    const team = currentTeam();
+    const team = editingTeamCtx || currentTeam();
     if (!team) return;
     const peer = isPeerTeam(team);
     const btn = event.submitter;
@@ -359,10 +394,30 @@ export function initMembersEvents({ refresh }) {
     }
   });
 
-  byId('delete-member-btn').addEventListener('click', async event => {
-    const team = currentTeam();
+  byId('unbind-member-btn').addEventListener('click', async event => {
+    const team = editingTeamCtx || currentTeam();
     if (!team || !editingMemberId) return;
-    const slot = team.members.find(m => m.member === editingMemberId);
+    const slot = (team.members || []).find(m => m.member === editingMemberId);
+    if (!confirm(`确认解绑「${slot?.name || editingMemberId}」的原会话？\n解绑后将取消该席位尚未送达的排队消息，并允许切换产品重新绑定。`)) return;
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    byId('member-form-error').textContent = '';
+    try {
+      await api('/control/team', { action: 'unbind_member', team_id: team.id, member: editingMemberId });
+      btn.hidden = true;
+      await refreshFn();
+      toast('原会话已解绑，现在可修改产品或重新绑定', 'warn');
+    } catch (err) {
+      handleError(err, byId('member-form-error'));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  byId('delete-member-btn').addEventListener('click', async event => {
+    const team = editingTeamCtx || currentTeam();
+    if (!team || !editingMemberId) return;
+    const slot = (team.members || []).find(m => m.member === editingMemberId);
     if (!confirm(`确认移出「${slot?.name || editingMemberId}」？`)) return;
     const btn = event.currentTarget;
     btn.disabled = true;

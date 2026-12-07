@@ -143,9 +143,12 @@ def serve(request):
     raise KeyError(method)
 
 
-if __name__ == '__main__':
-    sys.stdin.reconfigure(encoding='utf-8')
-    sys.stdout.reconfigure(encoding='utf-8')
+def main():
+    if sys.stdin is None or sys.stdout is None:
+        return 1
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     for line in sys.stdin:
         request = json.loads(line)
         if request.get('method') == 'notifications/initialized':
@@ -161,3 +164,8 @@ if __name__ == '__main__':
         print(json.dumps(response), flush=True)
         if request.get('method') == 'tools/list':
             member.start_auto_recover()
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

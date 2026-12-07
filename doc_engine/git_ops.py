@@ -5,6 +5,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from server.config_utils import NO_WINDOW
 from teams import Conflict
 
 
@@ -13,7 +14,7 @@ def detect_git_identity(workspace):
     try:
         proc = subprocess.run(
             ['gh', 'api', 'user', '--jq', '{name: (.name // .login), login: .login, id: .id, email: .email}'],
-            capture_output=True, text=True, encoding='utf-8', timeout=5,
+            capture_output=True, text=True, encoding='utf-8', timeout=5, creationflags=NO_WINDOW,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             data = json.loads(proc.stdout.strip())
@@ -29,9 +30,9 @@ def detect_git_identity(workspace):
     if workspace and Path(workspace).is_dir():
         try:
             n = subprocess.run(['git', '-C', str(workspace), 'config', 'user.name'],
-                               capture_output=True, text=True, encoding='utf-8', timeout=3)
+                               capture_output=True, text=True, encoding='utf-8', timeout=3, creationflags=NO_WINDOW)
             e = subprocess.run(['git', '-C', str(workspace), 'config', 'user.email'],
-                               capture_output=True, text=True, encoding='utf-8', timeout=3)
+                               capture_output=True, text=True, encoding='utf-8', timeout=3, creationflags=NO_WINDOW)
             if n.returncode == 0 and e.returncode == 0 and n.stdout.strip() and e.stdout.strip():
                 result['git'] = {'name': n.stdout.strip(), 'email': e.stdout.strip()}
         except (OSError, subprocess.SubprocessError):
@@ -42,7 +43,7 @@ def detect_git_identity(workspace):
 def _git_dir(wt_path):
     proc = subprocess.run(
         ['git', '-C', str(wt_path), 'rev-parse', '--path-format=absolute', '--git-dir'],
-        capture_output=True, text=True, encoding='utf-8', timeout=4,
+        capture_output=True, text=True, encoding='utf-8', timeout=4, creationflags=NO_WINDOW,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
         return None
@@ -61,19 +62,19 @@ def commit_agents_file(wt_path, author_name, author_email, message='docs(agents)
 
     # Ensure AGENTS.md is tracked and modified without unmerged conflict.
     tracked = subprocess.run(['git', '-C', str(wt), 'ls-files', '--error-unmatch', 'AGENTS.md'],
-                             capture_output=True, text=True, encoding='utf-8', timeout=4)
+                             capture_output=True, text=True, encoding='utf-8', timeout=4, creationflags=NO_WINDOW)
     if tracked.returncode != 0:
         return {'status': 'skipped', 'reason': 'AGENTS.md 未被 Git 跟踪'}
     unmerged = subprocess.run(['git', '-C', str(wt), 'ls-files', '--unmerged', '--', 'AGENTS.md'],
-                              capture_output=True, text=True, encoding='utf-8', timeout=4)
+                              capture_output=True, text=True, encoding='utf-8', timeout=4, creationflags=NO_WINDOW)
     if unmerged.stdout.strip():
         return {'status': 'skipped', 'reason': 'AGENTS.md 存在未解决的合并冲突'}
     staged_agents = subprocess.run(['git', '-C', str(wt), 'diff', '--cached', '--name-only', '--', 'AGENTS.md'],
-                                   capture_output=True, text=True, encoding='utf-8', timeout=4)
+                                   capture_output=True, text=True, encoding='utf-8', timeout=4, creationflags=NO_WINDOW)
     if staged_agents.stdout.strip():
         return {'status': 'skipped', 'reason': '暂存区已有未提交的 AGENTS.md 改动，避免覆盖'}
     diff = subprocess.run(['git', '-C', str(wt), 'diff', '--name-only', '--', 'AGENTS.md'],
-                          capture_output=True, text=True, encoding='utf-8', timeout=4)
+                          capture_output=True, text=True, encoding='utf-8', timeout=4, creationflags=NO_WINDOW)
     if not diff.stdout.strip():
         return {'status': 'unchanged', 'reason': 'AGENTS.md 相对 HEAD 无变更'}
 
@@ -81,13 +82,13 @@ def commit_agents_file(wt_path, author_name, author_email, message='docs(agents)
     commit = subprocess.run(
         ['git', '-C', str(wt), '-c', f'user.name={author_name}', '-c', f'user.email={author_email}',
          'commit', f'--author={author}', '--only', '-m', message, '--', 'AGENTS.md'],
-        capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15,
+        capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15, creationflags=NO_WINDOW,
     )
     if commit.returncode != 0:
         detail = (commit.stderr or commit.stdout or 'git commit 失败').strip()
         return {'status': 'failed', 'reason': detail[:240]}
     sha = subprocess.run(['git', '-C', str(wt), 'rev-parse', '--short=7', 'HEAD'],
-                         capture_output=True, text=True, encoding='utf-8', timeout=4).stdout.strip()
+                         capture_output=True, text=True, encoding='utf-8', timeout=4, creationflags=NO_WINDOW).stdout.strip()
     return {'status': 'committed', 'commit': sha}
 
 

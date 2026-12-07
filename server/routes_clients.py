@@ -4,50 +4,90 @@ import secrets
 import time
 import uuid
 
+from server.config_utils import console_python_executable, windowless_python_executable
 from server.global_access import acp_mcp_descriptor, agy_cli_wait_command
 from server.http_utils import required_text
-from teams import Conflict, display_worktree, team_mode
+from teams import Conflict, display_worktree, is_non_structured, team_mode
+from workspace import HOOK_SCHEMA_VERSION
 
 
-def handle_peer_request(handler, action, team, member, body):
+def _exec_peer_in_lock(handler, action, team, member, body):
+    """Execute write and lightweight peer actions atomically under members_lock.
+
+    Keeping route/binding/ticket verification and send/received persistence in the
+    same short members_lock critical section as unbind_member/remove_member/archive
+    prevents stale credentials from enqueuing or acking after revocation.
+    """
     store = handler.server.store
     team_id = team['id']
     if action in ('send', 'dispatch'):
-        name = required_text(body, 'to', 48)
+        name = required_text(body, 'to', 120)
         instruction = required_text(body, 'instruction' if action == 'dispatch' else 'text', 12000)
         request_id = body.get('request_id')
         if request_id is not None:
             request_id = required_text(body, 'request_id', 128)
         response = store.messages.send(team_id, member, name, instruction, request_id, mode=body.get('mode', 'auto'))
-        handler.respond(202, response)
-    elif action == 'roster':
-        handler.server.expire_members()
-        is_peer = team_mode(team) == 'peer'
-        with store.connect() as db:
-            roster = store.teams.roster(db, team, handler.server.members)
-            if is_peer:
-                rows = [
-                    {'name': slot['name'], 'product': slot['product'],
-                     'note': slot.get('note', ''), 'online': slot['online']}
-                    for slot in roster
-                ]
-            else:
-                fields = ('name', 'product', 'role', 'role_revision', 'worktree', 'responsibility', 'online')
-                rows = [{key: (display_worktree(slot[key]) if key == 'worktree' else slot[key]) for key in fields}
-                        for slot in roster]
-        handler.respond(200, {'team': team['name'], 'mode': 'peer' if is_peer else 'structured', 'members': rows})
-    elif action == 'whoami':
+        return (202, response)
+    if action == 'whoami':
         with store.connect() as db:
             identity = store.teams.member_identity(db, team, member)
         if not identity:
             raise Conflict('当前会话对应的成员已移出 Team。')
         identity.pop('worktree_raw', None)
-        handler.respond(200, identity)
-    elif action == 'received':
+        return (200, identity)
+    if action == 'received':
         ok = store.messages.received(team_id, member, required_text(body, 'id', 128), body.get('revision'))
-        handler.respond(200 if ok else 409, {'accepted': ok})
-    else:
-        handler.respond(404, {'error': 'Unknown member operation.'})
+        return (200 if ok else 409, {'accepted': ok})
+    return (404, {'error': 'Unknown member operation.'})
+
+
+def _snapshot_for_roster(handler, team, member):
+    """Capture an authorized point-in-time snapshot under members_lock for lock-free roster reads."""
+    handler.server.expire_members()
+    return (team, member, dict(handler.server.members), handler.server.codex_liveness())
+
+
+def handle_peer_roster(handler, team, member, bindings_snapshot, codex_snapshot):
+    """Serve read-only roster outside members_lock using the point-in-time snapshot captured at auth."""
+    store = handler.server.store
+    team_id = team['id']
+    non_struct = is_non_structured(team)
+    with store.connect() as db:
+        roster = store.teams.roster(
+            db, team, bindings_snapshot,
+            codex_status=codex_snapshot,
+            check_rollout_disk=True,
+        )
+        if non_struct:
+            rows = [
+                {'name': slot['name'], 'product': slot['product'],
+                 'note': slot.get('note', ''), 'online': slot['online']}
+                for slot in roster
+            ]
+        else:
+            fields = ('name', 'product', 'role', 'role_revision', 'worktree', 'responsibility', 'online')
+            rows = [{key: (display_worktree(slot[key]) if key == 'worktree' else slot[key]) for key in fields}
+                    for slot in roster]
+        cross_groups = store.cross_groups.member_groups_for_roster(
+            db, team_id, member, bindings_snapshot,
+            codex_status=codex_snapshot,
+            check_rollout_disk=True,
+        )
+    payload = {'team': team['name'], 'mode': team_mode(team), 'members': rows}
+    if cross_groups:
+        payload['cross_groups'] = cross_groups
+    handler.respond(200, payload)
+
+
+def handle_peer_request(handler, action, team, member, body):
+    if action == 'roster':
+        with handler.server.members_lock:
+            roster_req = _snapshot_for_roster(handler, team, member)
+        handle_peer_roster(handler, *roster_req)
+        return
+    with handler.server.members_lock:
+        peer_response = _exec_peer_in_lock(handler, action, team, member, body)
+    handler.respond(*peer_response)
 
 
 def handle_antigravity_request(handler):
@@ -90,12 +130,12 @@ def handle_antigravity_request(handler):
             if not team:
                 handler.respond(200, {'bound': False})
                 return
-            is_peer = team_mode(team) == 'peer'
-            handler.respond(200, {'bound': True, 'team': team['name'], 'mode': 'peer' if is_peer else 'structured',
+            non_struct = is_non_structured(team)
+            handler.respond(200, {'bound': True, 'team': team['name'], 'mode': team_mode(team),
                                   'name': team['alias'],
                                   'label': team['label'], 'route': team['route'], 'active': True,
-                                  'role': 'peer' if is_peer else team['roles']['antigravity'],
-                                  'hook_observed': False if is_peer else store.projects.observed(team['id'], 'antigravity'),
+                                  'role': 'peer' if non_struct else team['roles']['antigravity'],
+                                  'hook_observed': False if non_struct else store.projects.observed(team['id'], 'antigravity'),
                                   'delivery': store.messages.next(team['id'], team['member']),
                                   'message': store.inbox(team['id']) if team['captain'] == team['member'] else None})
             return
@@ -108,8 +148,17 @@ def handle_antigravity_request(handler):
             if team['captain'] != team['member'] or not store.acknowledge_reference(team['id'], ref):
                 raise Conflict('该旧结果不属于此窗口。')
             handler.respond(200, {'acknowledged': True})
+            return
+        if action == 'roster':
+            roster_req = _snapshot_for_roster(handler, team, team['member'])
+            peer_response = None
         else:
-            handle_peer_request(handler, action, team, team['member'], body)
+            roster_req = None
+            peer_response = _exec_peer_in_lock(handler, action, team, team['member'], body)
+    if roster_req is not None:
+        handle_peer_roster(handler, *roster_req)
+    else:
+        handler.respond(*peer_response)
 
 
 def _acp_poll_payload(handler, route=None, instance=None):
@@ -117,11 +166,10 @@ def _acp_poll_payload(handler, route=None, instance=None):
     team = store.teams.acp_member(route=route, instance=instance, touch=True)
     if not team:
         return {'bound': False}
-    is_peer = team_mode(team) == 'peer'
     return {
         'bound': True,
         'team': team['name'],
-        'mode': 'peer' if is_peer else 'structured',
+        'mode': team_mode(team),
         'name': team['alias'],
         'label': team['label'],
         'route': team['route'],
@@ -140,16 +188,18 @@ def handle_acp_request(handler):
             instance = required_text(body, 'instance', 64)
             code = required_text(body, 'code', 10).strip().lower()
             label = body.get('label')
+            mcp_py = windowless_python_executable()
             result = store.teams.bind_acp(session_id, instance, code, label)
-            result['mcp'] = acp_mcp_descriptor(port, result['route'])
+            result['mcp'] = acp_mcp_descriptor(port, result['route'], python_exe=mcp_py)
             handler.respond(200, result)
             return
         if action == 'restore':
             session_id = required_text(body, 'session_id', 128)
             instance = required_text(body, 'instance', 64)
+            mcp_py = windowless_python_executable()
             result = store.teams.restore_acp(session_id, instance)
             if result.get('bound') and result.get('route'):
-                result['mcp'] = acp_mcp_descriptor(port, result['route'])
+                result['mcp'] = acp_mcp_descriptor(port, result['route'], python_exe=mcp_py)
             handler.respond(200, result)
             return
         if action == 'unbind':
@@ -174,15 +224,27 @@ def handle_acp_request(handler):
         team = store.teams.acp_member(route=route, touch=True)
         if not team:
             raise Conflict('这个 AGY ACP 会话的绑定已失效。')
+        acp_ctx_req = None
+        roster_req = None
+        peer_response = None
         if action == 'context':
             paths = body.get('paths')
             if paths is not None and (not isinstance(paths, list) or len(paths) > 20):
                 raise ValueError('paths 格式不正确。')
-            event = body.get('event', 'prompt')
-            ctx = store.projects.acp_context(team, team['member'], team['session_id'], event=event, paths=paths)
-            handler.respond(200, ctx)
-            return
-        handle_peer_request(handler, action, team, team['member'], body)
+            acp_ctx_req = (team, team['member'], team['session_id'], body.get('event', 'prompt'), paths)
+        elif action == 'roster':
+            roster_req = _snapshot_for_roster(handler, team, team['member'])
+        else:
+            peer_response = _exec_peer_in_lock(handler, action, team, team['member'], body)
+    if acp_ctx_req is not None:
+        ctx = store.projects.acp_context(
+            acp_ctx_req[0], acp_ctx_req[1], acp_ctx_req[2], event=acp_ctx_req[3], paths=acp_ctx_req[4],
+        )
+        handler.respond(200, ctx)
+    elif roster_req is not None:
+        handle_peer_roster(handler, *roster_req)
+    else:
+        handler.respond(*peer_response)
 
 
 def handle_agy_cli_request(handler):
@@ -196,9 +258,13 @@ def handle_agy_cli_request(handler):
             session_id = body.get('session_id')
             if session_id is not None and (not isinstance(session_id, str) or len(session_id) > 128):
                 raise ValueError('session_id 格式不正确。')
+            console_py = console_python_executable()
             result = store.teams.bind_agy_cli(code, session_id=session_id, label=body.get('label'))
-            result['wait_command'] = agy_cli_wait_command(port, result['route'])
-            result['instruction'] = '请立即在后台运行 wait_command 启动静默收件监听（不要设置 NotificationTimeoutSeconds 等周期提醒超时）；监听会持续待机，仅在收到队友消息或绑定失效时退出并唤醒，处理回复后重新挂起同一条 wait_command。'
+            result['wait_command'] = agy_cli_wait_command(port, result['route'], python_exe=console_py)
+            result['instruction'] = (
+                '请立即用 IsDaemon=true（不要设置 NotificationTimeoutSeconds）在后台运行 wait_command 启动静默收件监听；'
+                '后续每次被队友消息唤醒时，先在第一步立即用 IsDaemon=true 重新挂起同一条 wait_command（可与首步工具调用并行），再处理消息。'
+            )
             handler.respond(200, result)
             return
         if action == 'restore':
@@ -206,11 +272,43 @@ def handle_agy_cli_request(handler):
             if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128:
                 handler.respond(200, {'bound': False})
                 return
+            console_py = console_python_executable()
             result = store.teams.restore_agy_cli(session_id)
             if result.get('bound') and result.get('route'):
-                result['wait_command'] = agy_cli_wait_command(port, result['route'])
-                result['instruction'] = '已自动恢复绑定。请立即在后台运行 wait_command 恢复静默收件监听（不要设置 NotificationTimeoutSeconds 等周期提醒超时）；仅在收到队友消息或绑定失效时退出并唤醒，处理回复后重新挂起同一条 wait_command。'
+                result['wait_command'] = agy_cli_wait_command(port, result['route'], python_exe=console_py)
+                result['instruction'] = (
+                    '已自动恢复绑定。请立即用 IsDaemon=true（不要设置 NotificationTimeoutSeconds）在后台运行 wait_command 恢复静默收件监听；'
+                    '后续每次被队友消息唤醒时，先在第一步立即用 IsDaemon=true 重新挂起同一条 wait_command，再处理消息。'
+                )
             handler.respond(200, result)
+            return
+        if action == 'heartbeat':
+            route = body.get('route')
+            if not isinstance(route, str) or not route.strip() or len(route) > 48:
+                handler.respond(200, {'bound': False})
+                return
+            team = store.teams.agy_cli_member(route=route.strip(), touch=True)
+            handler.respond(200, {'bound': bool(team)})
+            return
+        if action == 'stop-inbox':
+            session_id = body.get('session_id')
+            if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128:
+                handler.respond(200, {'delivery': None})
+                return
+            team = store.teams.agy_cli_member(session_id=session_id.strip(), touch=True)
+            if not team:
+                handler.respond(200, {'delivery': None})
+                return
+            delivery = store.messages.claim_hook_handoff(team['id'], team['member'])
+            if delivery:
+                try:
+                    handler.respond(200, {'delivery': delivery})
+                except OSError:
+                    store.messages.finalize_codex_hook(team['id'], team['member'], delivery['id'], delivery['revision'], 'unconfirmed')
+                    raise
+                store.messages.finalize_codex_hook(team['id'], team['member'], delivery['id'], delivery['revision'], 'accepted')
+            else:
+                handler.respond(200, {'delivery': None})
             return
         if action == 'poll':
             route = body.get('route')
@@ -221,14 +319,13 @@ def handle_agy_cli_request(handler):
             if not team:
                 handler.respond(200, {'bound': False})
                 return
-            is_peer = team_mode(team) == 'peer'
             delivery = store.messages.next(team['id'], team['member'])
             if delivery and body.get('accept') is True:
                 store.messages.received(team['id'], team['member'], delivery['id'], delivery['revision'])
             handler.respond(200, {
                 'bound': True,
                 'team': team['name'],
-                'mode': 'peer' if is_peer else 'structured',
+                'mode': team_mode(team),
                 'name': team['alias'],
                 'label': team['label'],
                 'route': team['route'],
@@ -239,7 +336,16 @@ def handle_agy_cli_request(handler):
         team = store.teams.agy_cli_member(route=route, touch=True)
         if not team:
             raise Conflict('这个 AGY CLI 会话的绑定已失效。')
-        handle_peer_request(handler, action, team, team['member'], body)
+        if action == 'roster':
+            roster_req = _snapshot_for_roster(handler, team, team['member'])
+            peer_response = None
+        else:
+            roster_req = None
+            peer_response = _exec_peer_in_lock(handler, action, team, team['member'], body)
+    if roster_req is not None:
+        handle_peer_roster(handler, *roster_req)
+    else:
+        handler.respond(*peer_response)
 
 
 def handle_desktop_request(handler):
@@ -266,6 +372,8 @@ def handle_desktop_request(handler):
             handler.respond(200, restored)
             return
     member = required_text(body, 'member', 48)
+    roster_req = None
+    peer_response = None
     with server.members_lock:
         server.expire_members()
         binding = server.members.get(member)
@@ -291,7 +399,8 @@ def handle_desktop_request(handler):
             message = store.inbox(team['id']) if team['captain'] == member else None
             handler.respond(200, {'task': dict(task) if task else None, 'message': message,
                                   'delivery': store.messages.next(team['id'], member)})
-        elif action == 'complete':
+            return
+        if action == 'complete':
             task_id = required_text(body, 'task_id', 36)
             status = body.get('status')
             if status not in ('completed', 'interrupted'):
@@ -300,13 +409,21 @@ def handle_desktop_request(handler):
             if not store.finish_member(member, instance, task_id, status, result):
                 raise Conflict('这个旧任务不属于此会话。')
             handler.respond(200, {'accepted': True})
-        elif action == 'ack':
+            return
+        if action == 'ack':
             if team['captain'] != member or not store.acknowledge(
                     body.get('task_id'), body.get('message_id'), team['id']):
                 raise Conflict('该旧结果不属于此窗口。')
             handler.respond(200, {'acknowledged': True})
+            return
+        if action == 'roster':
+            roster_req = _snapshot_for_roster(handler, team, member)
         else:
-            handle_peer_request(handler, action, team, member, body)
+            peer_response = _exec_peer_in_lock(handler, action, team, member, body)
+    if roster_req is not None:
+        handle_peer_roster(handler, *roster_req)
+    elif peer_response is not None:
+        handler.respond(*peer_response)
 
 
 def handle_project_request(handler):
@@ -314,16 +431,23 @@ def handle_project_request(handler):
     body = handler.read_json()
     server = handler.server
     store = server.store
-    with server.members_lock:
-        if action == 'context':
-            product = body.get('product')
-            session_id = body.get('session_id')
-            event = body.get('event')
-            if product == 'codex' and isinstance(session_id, str) and session_id:
+    if action == 'context':
+        product = body.get('product')
+        session_id = body.get('session_id')
+        event = body.get('event')
+        if product == 'codex' and isinstance(session_id, str) and session_id:
+            with server.members_lock:
                 server.note_codex_hook(session_id, event or 'UserPromptSubmit')
-            handler.respond(200, store.projects.context(body.get('team_id'), product,
-                                                        session_id, event,
-                                                        body.get('paths')))
+        ctx = store.projects.context(
+            body.get('team_id'), product, session_id, event, body.get('paths'),
+        )
+        handler.respond(200, ctx)
+        return
+    with server.members_lock:
+        if action == 'heartbeat':
+            if body.get('product', 'codex') == 'codex':
+                server.note_codex_mcp_heartbeat()
+            handler.respond(200, {'ok': True})
             return
         if action == 'inbox':
             session_id = body.get('session_id')
@@ -336,8 +460,10 @@ def handle_project_request(handler):
                 return
             stop_active = bool(body.get('stop_hook_active'))
             with store.connect() as db:
+                deployed = None
                 if body.get('scope') != 'global':
-                    if not store.projects.deployed_team(db, body.get('team_id'), body.get('paths')):
+                    deployed = store.projects.deployed_team(db, body.get('team_id'), body.get('paths'))
+                    if not deployed:
                         handler.respond(200, {'delivery': None})
                         return
                 row = db.execute('SELECT member FROM codex_bindings WHERE thread_id=?', (session_id,)).fetchone()
@@ -349,7 +475,14 @@ def handle_project_request(handler):
                 if not team:
                     handler.respond(200, {'delivery': None})
                     return
-                if team_mode(team) != 'peer':
+                if deployed is not None and deployed['id'] != team['id']:
+                    handler.respond(200, {'delivery': None})
+                    return
+                if body.get('scope') == 'global':
+                    db.execute('''INSERT INTO project_hook_events VALUES (?,?,?,?)
+                                  ON CONFLICT(team_id,product) DO UPDATE SET last_seen=excluded.last_seen,event=excluded.event''',
+                               (0, 'codex_global', time.time(), f'{server.server_port}:{HOOK_SCHEMA_VERSION}:{event}'))
+                if not is_non_structured(team):
                     db.execute('''INSERT INTO project_hook_events VALUES (?,?,?,?)
                                   ON CONFLICT(team_id,product) DO UPDATE SET last_seen=excluded.last_seen,event=excluded.event''',
                                (team['id'], 'codex', time.time(), event))
@@ -373,16 +506,25 @@ def handle_project_request(handler):
         tickets = server.tool_tickets
         if action == 'ticket':
             session_id = required_text(body, 'session_id', 36)
-            with store.connect() as db:
-                if body.get('scope') != 'global':
-                    if not store.projects.deployed_team(db, body.get('team_id'), body.get('paths')):
-                        raise Conflict('当前项目尚未部署 Team Hub Hook。')
-                row = db.execute('SELECT member FROM codex_bindings WHERE thread_id=?', (session_id,)).fetchone()
-            if not row or not store.teams.member_team(row[0]):
-                raise Conflict('请先在管理台绑定此 Codex 聊天。')
             tool = required_text(body, 'tool', 20)
             if tool not in ('send', 'roster', 'whoami'):
                 raise ValueError('未知 Team 工具。')
+            with store.connect() as db:
+                deployed = None
+                if body.get('scope') != 'global':
+                    deployed = store.projects.deployed_team(db, body.get('team_id'), body.get('paths'))
+                    if not deployed:
+                        raise Conflict('当前项目尚未部署 Team Hub Hook。')
+                row = db.execute('SELECT member FROM codex_bindings WHERE thread_id=?', (session_id,)).fetchone()
+                member_team = store.teams.member_team(row[0], db) if row else None
+                if not row or not member_team:
+                    raise Conflict('请先在管理台绑定此 Codex 聊天。')
+                if deployed is not None and deployed['id'] != member_team['id']:
+                    raise Conflict('当前聊天的绑定 Team 与项目部署 Team 不一致。')
+                if body.get('scope') == 'global':
+                    db.execute('''INSERT INTO project_hook_events VALUES (?,?,?,?)
+                                  ON CONFLICT(team_id,product) DO UPDATE SET last_seen=excluded.last_seen,event=excluded.event''',
+                               (0, 'codex_global', time.time(), f'{server.server_port}:{HOOK_SCHEMA_VERSION}:PreToolUse'))
             server.note_codex_hook(session_id, 'PreToolUse')
             key = uuid.uuid4().hex
             tickets[key] = (row[0], tool, time.monotonic() + 15, session_id)
@@ -395,6 +537,16 @@ def handle_project_request(handler):
             team = store.teams.member_team(ticket[0])
             if not team:
                 raise Conflict('此成员当前没有 Team。')
-            handle_peer_request(handler, ticket[1], team, ticket[0], body)
+            if ticket[1] == 'roster':
+                roster_req = _snapshot_for_roster(handler, team, ticket[0])
+                peer_response = None
+            else:
+                roster_req = None
+                peer_response = _exec_peer_in_lock(handler, ticket[1], team, ticket[0], body)
+        else:
+            handler.respond(404, {'error': 'Unknown project operation.'})
             return
-        handler.respond(404, {'error': 'Unknown project operation.'})
+    if roster_req is not None:
+        handle_peer_roster(handler, *roster_req)
+    else:
+        handler.respond(*peer_response)

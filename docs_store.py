@@ -128,17 +128,35 @@ class DocStore:
             (team_id, doc_key, target, digest, time.time()),
         )
 
-    def detect_external_changes(self, db, team):
+    def _init_baseline_from_snapshot(self, wdb, team_id, workspace, doc_key, target, text):
+        """Conditionally insert baseline and initial revision from the exact same content snapshot."""
+        cur_team = wdb.execute(
+            'SELECT workspace FROM teams WHERE id=? AND archived=0', (team_id,),
+        ).fetchone()
+        if not cur_team or cur_team['workspace'] != workspace:
+            return False
+        digest = sha256_text(text)
+        cur = wdb.execute(
+            '''INSERT OR IGNORE INTO doc_baselines(team_id,doc_key,target,content_hash,updated_at)
+               VALUES (?,?,?,?,?)''',
+            (team_id, doc_key, target, digest, time.time()),
+        )
+        if cur.rowcount == 1:
+            self._record_revision(wdb, team_id, doc_key, target, text, 'initial', '首次纳入管理基线')
+            return True
+        return False
+
+    def detect_external_changes(self, db, team, worktrees=None, file_hash_cache=None, force_refresh=False):
         workspace = team.get('workspace') if isinstance(team, dict) else team['workspace']
         if not workspace or not Path(workspace).is_dir():
             return []
         team_id = team['id']
         team_name = team['name']
         alerts = []
-        worktrees = discover_worktrees(workspace)
+        wt_list = discover_worktrees(workspace) if worktrees is None else worktrees
 
         checks = []
-        for wt in worktrees:
+        for wt in wt_list:
             ag_file = Path(wt['path']) / 'AGENTS.md'
             if ag_file.is_file():
                 checks.append(('agents', wt['relative'], ag_file))
@@ -149,22 +167,40 @@ class DocStore:
             if override.is_file():
                 checks.append((doc_key, '', override))
 
-        changed_db = False
+        existing_baselines = {
+            (row['doc_key'], row['target']): row['content_hash']
+            for row in db.execute(
+                'SELECT doc_key, target, content_hash FROM doc_baselines WHERE team_id=?',
+                (team_id,),
+            ).fetchall()
+        }
+
+        # Step A: Read-only sampling outside any write transaction.
+        missing = []
         for doc_key, target, path in checks:
+            key = str(path)
+            baseline_hash = existing_baselines.get((doc_key, target))
             try:
-                text = path.read_text(encoding='utf-8', errors='replace')
+                st = path.stat()
             except OSError:
                 continue
-            digest = sha256_text(text)
-            row = db.execute(
-                'SELECT content_hash FROM doc_baselines WHERE team_id=? AND doc_key=? AND target=?',
-                (team_id, doc_key, target),
-            ).fetchone()
-            if row is None:
-                self._set_baseline(db, team_id, doc_key, target, digest)
-                self._record_revision(db, team_id, doc_key, target, text, 'initial', '首次纳入管理基线')
-                changed_db = True
-            elif row['content_hash'] != digest:
+            sig = (st.st_mtime_ns, st.st_size)
+            # Never reuse digest-only cache when baseline is missing; always read fresh text+hash together.
+            cached = None if (baseline_hash is None or force_refresh or file_hash_cache is None) else file_hash_cache.get(key)
+            if cached is not None and cached[0] == sig:
+                digest = cached[1]
+                text = None
+            else:
+                try:
+                    text = path.read_text(encoding='utf-8', errors='replace')
+                except OSError:
+                    continue
+                digest = sha256_text(text)
+                if file_hash_cache is not None:
+                    file_hash_cache[key] = (sig, digest)
+            if baseline_hash is None:
+                missing.append((doc_key, target, text))
+            elif baseline_hash != digest:
                 alerts.append({
                     'team_id': team_id,
                     'team_name': team_name,
@@ -173,8 +209,13 @@ class DocStore:
                     'target': target,
                     'disk_hash': digest[:12],
                 })
-        if changed_db:
-            db.commit()
+
+        if missing:
+            # Step B: Short conditional idempotent baseline initialization from the exact sampled text snapshot.
+            with self.store.connect() as wdb:
+                wdb.execute('BEGIN IMMEDIATE')
+                for doc_key, target, text in missing:
+                    self._init_baseline_from_snapshot(wdb, team_id, workspace, doc_key, target, text)
         return alerts
 
     def get_doc(self, team_id, doc_key, worktree=''):
@@ -184,7 +225,8 @@ class DocStore:
             team = self.store.teams.get(db, team_id)
             if not team or not team['workspace']:
                 raise Conflict('该 Team 尚未配置工作区。')
-            content, on_disk, file_path = self._read_effective(team['workspace'], doc_key, target)
+            workspace = team['workspace']
+            content, on_disk, file_path = self._read_effective(workspace, doc_key, target)
             digest = sha256_text(content)
             baseline = db.execute(
                 'SELECT content_hash FROM doc_baselines WHERE team_id=? AND doc_key=? AND target=?',
@@ -192,7 +234,14 @@ class DocStore:
             ).fetchone()
             external_changed = bool(on_disk and baseline and baseline['content_hash'] != digest)
             if on_disk and baseline is None:
-                self._set_baseline(db, team_id, doc_key, target, digest)
+                with self.store.connect() as wdb:
+                    wdb.execute('BEGIN IMMEDIATE')
+                    self._init_baseline_from_snapshot(wdb, team_id, workspace, doc_key, target, content)
+                baseline = db.execute(
+                    'SELECT content_hash FROM doc_baselines WHERE team_id=? AND doc_key=? AND target=?',
+                    (team_id, doc_key, target),
+                ).fetchone()
+                external_changed = bool(baseline and baseline['content_hash'] != digest)
                 self._record_revision(db, team_id, doc_key, target, content, 'initial', '首次纳入管理基线')
                 db.commit()
             revisions = [dict(row) for row in db.execute(

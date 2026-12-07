@@ -9,6 +9,7 @@ import {
   fmtTime,
   formatCommitSummary,
   handleError,
+  session,
   setSelectOptions,
   shortenPath,
   syncIndicators,
@@ -26,6 +27,7 @@ let similarThreshold = 0.55;
 let similarActionMode = 'remove'; // 'remove' | 'replace'
 let similarMatches = [];
 let previewRevId = null;
+let docLoadSeq = 0;
 let refreshFn = () => Promise.resolve();
 
 export function hasAgentsOverview() {
@@ -362,9 +364,12 @@ function renderAppendInspector(scope = 'shared') {
 export async function loadDocsStudio() {
   const team = currentTeam();
   if (!team) return;
+  const reqSeq = ++docLoadSeq;
+  const reqTeamId = team.id;
   byId('doc-error').textContent = '';
   try {
-    const overview = await api('/control/doc', { team_id: team.id, action: 'agents_overview' });
+    const overview = await api('/control/doc', { team_id: reqTeamId, action: 'agents_overview' });
+    if (reqSeq !== docLoadSeq || session.viewKind !== 'team' || session.selectedTeamId !== reqTeamId) return;
     agentsOverview = overview;
     const sg = overview.shared_group || {};
     if (activeDocKey === 'agents' && activeAgentsMode === 'shared' && !sg.count) {
@@ -377,13 +382,14 @@ export async function loadDocsStudio() {
       : '';
 
     const data = await api('/control/doc', {
-      team_id: team.id,
+      team_id: reqTeamId,
       action: 'get',
       doc_key: activeDocKey,
       worktree: fetchTarget,
     });
+    if (reqSeq !== docLoadSeq || session.viewKind !== 'team' || session.selectedTeamId !== reqTeamId) return;
     currentDocData = data;
-    renderLeftRail(team);
+    renderLeftRail(currentTeam() || team);
 
     const ta = byId('doc-textarea');
     byId('doc-note').value = '';

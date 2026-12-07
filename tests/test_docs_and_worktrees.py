@@ -59,7 +59,7 @@ class DocsAndWorktreesTest(HubTestCase):
         wt_voice = repo / 'voice-pipeline'
         subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-b', 'voice', str(wt_voice)],
                        check=True, capture_output=True)
-        before_sync = {w['relative']: w for w in self.api('/control/worktrees', {'team_id': team})['worktrees']}
+        before_sync = {w['relative']: w for w in self.api('/control/worktrees', {'team_id': team, 'force': True})['worktrees']}
         self.assertFalse(before_sync['voice-pipeline']['deployed'])
         self.api('/control/project', {'team_id': team, 'action': 'sync'})
         after_sync = {w['relative']: w for w in self.api('/control/worktrees', {'team_id': team})['worktrees']}

@@ -16,7 +16,7 @@ PRODUCT_ROLES = {
     'agy_cli': 'worker',
 }
 ROLES = ('captain', 'worker', 'reviewer', 'helper', 'reviewer+helper')
-TEAM_MODES = ('structured', 'peer')
+TEAM_MODES = ('structured', 'peer', 'solo')
 PEER_ROLE = 'peer'
 UNBOUNDED_WORKTREE_LABEL = '项目内不限（注意避免多线写入冲突）'
 
@@ -27,6 +27,11 @@ def team_mode(row):
     except (KeyError, IndexError, TypeError):
         value = None
     return value if value in TEAM_MODES else 'structured'
+
+
+def is_non_structured(row_or_mode):
+    mode = row_or_mode if isinstance(row_or_mode, str) else team_mode(row_or_mode)
+    return mode in ('peer', 'solo')
 
 
 def display_worktree(value):
@@ -211,39 +216,62 @@ class Teams:
 
     def active(self):
         with self.store.connect() as db:
-            row = db.execute('SELECT * FROM teams WHERE archived=0 ORDER BY active DESC,id LIMIT 1').fetchone()
+            row = db.execute(
+                "SELECT * FROM teams WHERE archived=0 AND COALESCE(mode,'structured')<>'solo' ORDER BY active DESC,id LIMIT 1"
+            ).fetchone()
             return self.view(row) if row else None
 
-    def list(self):
+    def list(self, include_solo=False):
         with self.store.connect() as db:
+            sql = 'SELECT * FROM teams WHERE archived=0 ORDER BY id' if include_solo else (
+                "SELECT * FROM teams WHERE archived=0 AND COALESCE(mode,'structured')<>'solo' ORDER BY id"
+            )
             return [self.view(team) | {'members': self.roster(db, team)}
-                    for team in db.execute('SELECT * FROM teams WHERE archived=0 ORDER BY id').fetchall()]
+                    for team in db.execute(sql).fetchall()]
 
-    def roster(self, db, team, connected=()):
+    def roster(self, db, team, connected=(), codex_status=None, check_rollout_disk=True):
         mode = team_mode(team)
+        non_struct = is_non_structured(mode)
         now_cutoff = time.time() - 35
-        return [dict(row) | {
-            'role': PEER_ROLE if mode == 'peer' else (
-                row['role'] if row['role'] in ROLES else self.view(team)['roles'].get(row['product'], 'worker')
-            ),
-            'note': row['responsibility'] if mode == 'peer' else '',
-            'online': bool(row['window_online'] or row['acp_online'] or row['cli_online'] or row['member'] in connected) if not row['codex_bound'] else None
-        } for row in db.execute("""
+        mcp_alive = bool(codex_status and codex_status.get('mcp_alive'))
+        active_threads = (codex_status.get('active_threads') or ()) if codex_status else ()
+        rows = []
+        for row in db.execute("""
             SELECT r.member,COALESCE(r.alias,r.member) AS name,r.product,r.role,r.role_revision,
                    r.model,r.worktree,r.responsibility,
+                   COALESCE(mc.paused,0) AS paused,
+                   (mc.instance IS NOT NULL OR mc.claude_session_id IS NOT NULL) AS desktop_bound,
                    w.label AS window_label,w.instance IS NOT NULL AS window_bound,
                    COALESCE(w.last_seen>=?,0) AS window_online,
                    a.label AS acp_label,a.session_id IS NOT NULL AS acp_bound,
                    COALESCE(a.last_seen>=?,0) AS acp_online,
                    cli.label AS cli_label,cli.route IS NOT NULL AS cli_bound,
                    COALESCE(cli.last_seen>=?,0) AS cli_online,
-                   cb.thread_id IS NOT NULL AS codex_bound
-            FROM roster r LEFT JOIN antigravity_members w ON w.team_id=r.team_id AND w.member=r.member
+                   cb.thread_id IS NOT NULL AS codex_bound,
+                   cb.thread_id AS thread_id,
+                   cb.rollout AS _codex_rollout
+            FROM roster r LEFT JOIN member_controls mc ON mc.name=r.member
+            LEFT JOIN antigravity_members w ON w.team_id=r.team_id AND w.member=r.member
             LEFT JOIN acp_members a ON a.team_id=r.team_id AND a.member=r.member
             LEFT JOIN agy_cli_members cli ON cli.team_id=r.team_id AND cli.member=r.member
             LEFT JOIN codex_bindings cb ON cb.member=r.member
             WHERE r.team_id=? ORDER BY name COLLATE NOCASE
-        """, (now_cutoff, now_cutoff, now_cutoff, team['id']))]
+        """, (now_cutoff, now_cutoff, now_cutoff, team['id'])):
+            item = dict(row)
+            codex_tid = item.get('thread_id')
+            codex_rollout = item.pop('_codex_rollout', None)
+            if item['codex_bound']:
+                rollout_ok = bool(codex_rollout and (Path(codex_rollout).is_file() if check_rollout_disk else True))
+                online = bool(rollout_ok and (mcp_alive or (codex_tid in active_threads)))
+            else:
+                online = bool(item['window_online'] or item['acp_online'] or item['cli_online'] or item['member'] in connected)
+            item['role'] = PEER_ROLE if non_struct else (
+                item['role'] if item['role'] in ROLES else self.view(team)['roles'].get(item['product'], 'worker')
+            )
+            item['note'] = item['responsibility'] if non_struct else ''
+            item['online'] = online
+            rows.append(item)
+        return rows
 
     def member_identity(self, db, team, member):
         row = db.execute("""
@@ -254,10 +282,10 @@ class Teams:
         if row is None:
             return None
         mode = team_mode(team)
-        if mode == 'peer':
+        if is_non_structured(mode):
             return {
                 'team': team['name'],
-                'mode': 'peer',
+                'mode': mode,
                 'member': row['member'],
                 'name': row['name'],
                 'product': row['product'],
@@ -554,12 +582,121 @@ class Teams:
                            (now, row['id'], row['member'], now - 8))
             return self.view(row)
 
+    def create_solo_member_in_db(self, db, name, product):
+        alias = short_text(name, 48, '成员名')
+        if product not in PRODUCT_ROLES:
+            raise ValueError('请选择 Agent 产品。')
+        team_id = db.execute(
+            "INSERT INTO teams (name,captain,active,archived,workspace,roles,revision,mode) VALUES (?,'',0,0,'','{}',0,'solo')",
+            (alias,),
+        ).lastrowid
+        member = self.new_member(db)
+        db.execute(
+            """INSERT INTO roster
+               (team_id,member,role,alias,product,responsibility,seen_revision,role_revision,model,worktree)
+               VALUES (?,?,?,?,?,'',0,1,'','')""",
+            (team_id, member, PEER_ROLE, alias, product),
+        )
+        return team_id, member, alias
+
+    @staticmethod
+    def _assert_member_safe_to_detach(db, team_id, member):
+        if db.execute(
+            "SELECT 1 FROM tasks WHERE team_id=? AND recipient=? AND status IN ('queued','running')",
+            (team_id, member),
+        ).fetchone():
+            raise Conflict('该成员还有旧任务在执行。')
+        if db.execute(
+            "SELECT 1 FROM team_messages WHERE team_id=? AND recipient=? AND delivered IN ('submitting','cancel_requested')",
+            (team_id, member),
+        ).fetchone():
+            raise Conflict('该原会话正在接收消息，请稍后操作。')
+
+    @staticmethod
+    def _assert_team_safe_to_archive(db, team_id, check_hooks=True):
+        if db.execute(
+            """SELECT 1 FROM tasks WHERE team_id=?
+               AND (status IN ('queued','running') OR (result IS NOT NULL AND acknowledged=0))""",
+            (team_id,),
+        ).fetchone():
+            raise Conflict('这个 Team 仍有旧任务在执行或等待接收。')
+        if db.execute(
+            "SELECT 1 FROM team_messages WHERE team_id=? AND delivered IN ('submitting','cancel_requested')",
+            (team_id,),
+        ).fetchone():
+            raise Conflict('该 Team 有成员正在接收消息，请稍后再归档。')
+        if check_hooks:
+            team = db.execute('SELECT mode FROM teams WHERE id=?', (team_id,)).fetchone()
+            if team and team_mode(team) != 'solo':
+                if db.execute('SELECT 1 FROM project_deployments WHERE team_id=?', (team_id,)).fetchone():
+                    raise Conflict('请先撤销这个 Team 的项目 Hook。')
+
+    @staticmethod
+    def archive_team_in_db(db, team_id):
+        Teams._assert_team_safe_to_archive(db, team_id)
+        roster_members = [
+            row['member']
+            for row in db.execute('SELECT member FROM roster WHERE team_id=?', (team_id,)).fetchall()
+        ]
+        db.execute('UPDATE teams SET archived=1,active=0 WHERE id=?', (team_id,))
+        db.execute(
+            'UPDATE antigravity_members SET instance=NULL,route=NULL,code=NULL,last_seen=NULL,conversation_id=NULL WHERE team_id=?',
+            (team_id,),
+        )
+        db.execute(
+            'UPDATE acp_members SET session_id=NULL,instance=NULL,route=NULL,code=NULL,last_seen=NULL WHERE team_id=?',
+            (team_id,),
+        )
+        db.execute(
+            'UPDATE agy_cli_members SET session_id=NULL,route=NULL,code=NULL,last_seen=NULL WHERE team_id=?',
+            (team_id,),
+        )
+        detached_members = []
+        detached_threads = []
+        for m in roster_members:
+            other_active = db.execute(
+                '''SELECT 1 FROM roster r JOIN teams t ON t.id=r.team_id
+                   WHERE r.member=? AND r.team_id<>? AND t.archived=0''',
+                (m, team_id),
+            ).fetchone()
+            if other_active:
+                continue
+            detached_members.append(m)
+            cb = db.execute('SELECT thread_id FROM codex_bindings WHERE member=?', (m,)).fetchone()
+            if cb and cb['thread_id']:
+                detached_threads.append(cb['thread_id'])
+            db.execute('DELETE FROM codex_bindings WHERE member=?', (m,))
+            db.execute(
+                'UPDATE member_controls SET claude_session_id=NULL,instance=NULL,rebind_code=NULL WHERE name=?',
+                (m,),
+            )
+        db.execute(
+            "UPDATE team_messages SET delivered='canceled' WHERE team_id=? AND delivered IS NULL",
+            (team_id,),
+        )
+        db.execute(
+            "UPDATE team_messages SET delivered='canceled' WHERE sender_team_id=? AND group_id IS NOT NULL AND delivered IS NULL",
+            (team_id,),
+        )
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_group_teams'").fetchone():
+            affected_groups = [
+                r['group_id']
+                for r in db.execute(
+                    'SELECT DISTINCT group_id FROM cross_group_teams WHERE team_id=?', (team_id,)
+                ).fetchall()
+            ]
+            db.execute('DELETE FROM cross_group_members WHERE team_id=?', (team_id,))
+            db.execute('DELETE FROM cross_group_teams WHERE team_id=?', (team_id,))
+            for gid in affected_groups:
+                db.execute('UPDATE cross_groups SET revision=revision+1 WHERE id=?', (gid,))
+        return detached_members, detached_threads
+
     def edit(self, action, body):
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if action == 'create':
                 mode = body.get('mode', 'structured') or 'structured'
-                if mode not in TEAM_MODES:
+                if mode not in ('structured', 'peer'):
                     raise ValueError('请选择有效的 Team 类型。')
                 name = short_text(body.get('name'), 60, 'Team 名称')
                 if mode == 'peer':
@@ -591,13 +728,15 @@ class Teams:
             mode = team_mode(team)
             member = body.get('member')
             if action == 'rename':
+                if mode == 'solo':
+                    raise Conflict('请直接编辑独立单成员名称。')
                 name = short_text(body.get('name'), 60, 'Team 名称')
                 if name != team['name']:
                     db.execute('UPDATE teams SET name=? WHERE id=?', (name, team_id))
                     self.bump(db, team_id)
             elif action == 'workspace':
-                if mode == 'peer':
-                    raise Conflict('无分工 Team 不使用工作区配置。')
+                if is_non_structured(mode):
+                    raise Conflict('无分工或单人 Team 不使用工作区配置。')
                 raw = short_text(body.get('workspace'), 1000, '工作区路径')
                 path = Path(raw)
                 if not path.is_absolute() or not path.is_dir():
@@ -614,22 +753,23 @@ class Teams:
                     db.execute('UPDATE teams SET workspace=?,roles=? WHERE id=?',
                                (workspace, json.dumps(selected_roles), team_id))
                     self.bump(db, team_id)
+            elif action == 'archive_check':
+                if mode == 'solo':
+                    raise Conflict('独立单成员请通过跨队讨论组移出或解散来归档。')
+                self._assert_team_safe_to_archive(db, team_id, check_hooks=False)
+                return {'ok': True}
             elif action == 'archive':
-                if db.execute("""SELECT 1 FROM tasks WHERE team_id=?
-                    AND (status IN ('queued','running') OR (result IS NOT NULL AND acknowledged=0))""",
-                              (team_id,)).fetchone():
-                    raise Conflict('这个 Team 仍有旧任务在执行或等待接收。')
-                if db.execute('SELECT 1 FROM project_deployments WHERE team_id=?', (team_id,)).fetchone():
-                    raise Conflict('请先撤销这个 Team 的项目 Hook。')
-                db.execute('UPDATE teams SET archived=1,active=0 WHERE id=?', (team_id,))
-                db.execute('UPDATE antigravity_members SET conversation_id=NULL WHERE team_id=?', (team_id,))
-                db.execute('UPDATE acp_members SET session_id=NULL,instance=NULL,route=NULL,code=NULL,last_seen=NULL WHERE team_id=?', (team_id,))
-                db.execute('UPDATE agy_cli_members SET session_id=NULL,route=NULL,code=NULL,last_seen=NULL WHERE team_id=?', (team_id,))
-                db.execute('''UPDATE member_controls SET claude_session_id=NULL,instance=NULL,rebind_code=NULL
-                              WHERE name IN (SELECT member FROM roster WHERE team_id=?)''', (team_id,))
+                if mode == 'solo':
+                    raise Conflict('独立单成员请通过跨队讨论组移出或解散来归档。')
+                detached_members, detached_threads = self.archive_team_in_db(db, team_id)
+                return {
+                    'updated': True,
+                    'detached_members': detached_members,
+                    'detached_threads': detached_threads,
+                }
             elif action == 'git_identity':
-                if mode == 'peer':
-                    raise Conflict('无分工 Team 不使用 Git 提交身份配置。')
+                if is_non_structured(mode):
+                    raise Conflict('无分工或单人 Team 不使用 Git 提交身份配置。')
                 git_name = optional_text(body.get('git_author_name'), 80, 'Git 作者名')
                 git_email = optional_text(body.get('git_author_email'), 160, 'Git 邮箱')
                 if bool(git_name) != bool(git_email):
@@ -638,24 +778,83 @@ class Teams:
                            (git_name, git_email, team_id))
             elif action == 'member':
                 return self.save_member(db, team, body)
-            elif action == 'remove_member':
-                if db.execute("""SELECT 1 FROM tasks WHERE team_id=? AND recipient=?
-                                  AND status IN ('queued','running')""", (team_id, member)).fetchone():
-                    raise Conflict('该成员还有旧任务在执行。')
-                if db.execute("""SELECT 1 FROM team_messages WHERE team_id=? AND recipient=?
-                                  AND delivered='submitting'""", (team_id, member)).fetchone():
-                    raise Conflict('该原会话正在接收消息，请稍后移除。')
-                if not db.execute('DELETE FROM roster WHERE team_id=? AND member=?', (team_id, member)).rowcount:
+            elif action == 'unbind_member':
+                if not isinstance(member, str) or not db.execute(
+                        'SELECT 1 FROM roster WHERE team_id=? AND member=?', (team_id, member)).fetchone():
                     raise Conflict('该成员已移出这个 Team。')
+                self._assert_member_safe_to_detach(db, team_id, member)
+                other_active = db.execute(
+                    '''SELECT 1 FROM roster r JOIN teams t ON t.id=r.team_id
+                       WHERE r.member=? AND r.team_id<>? AND t.archived=0''',
+                    (member, team_id),
+                ).fetchone()
+                db.execute('DELETE FROM antigravity_members WHERE team_id=? AND member=?', (team_id, member))
+                db.execute('DELETE FROM acp_members WHERE team_id=? AND member=?', (team_id, member))
+                db.execute('DELETE FROM agy_cli_members WHERE team_id=? AND member=?', (team_id, member))
+                detached_members = []
+                detached_threads = []
+                if not other_active:
+                    detached_members.append(member)
+                    cb = db.execute('SELECT thread_id FROM codex_bindings WHERE member=?', (member,)).fetchone()
+                    if cb and cb['thread_id']:
+                        detached_threads.append(cb['thread_id'])
+                    db.execute('DELETE FROM codex_bindings WHERE member=?', (member,))
+                    db.execute(
+                        'UPDATE member_controls SET instance=NULL,rebind_code=NULL,claude_session_id=NULL WHERE name=?',
+                        (member,),
+                    )
+                db.execute(
+                    "UPDATE team_messages SET delivered='canceled' WHERE team_id=? AND recipient=? AND delivered IS NULL",
+                    (team_id, member),
+                )
+                self.bump(db, team_id)
+                return {
+                    'updated': True,
+                    'detached_members': detached_members,
+                    'detached_threads': detached_threads,
+                }
+            elif action == 'remove_member':
+                if mode == 'solo':
+                    raise Conflict('独立单成员请在跨队讨论组中移出或解散讨论组。')
+                if not isinstance(member, str) or not db.execute(
+                        'SELECT 1 FROM roster WHERE team_id=? AND member=?', (team_id, member)).fetchone():
+                    raise Conflict('该成员已移出这个 Team。')
+                self._assert_member_safe_to_detach(db, team_id, member)
+                db.execute('DELETE FROM roster WHERE team_id=? AND member=?', (team_id, member))
                 db.execute('DELETE FROM antigravity_members WHERE team_id=? AND member=?', (team_id, member))
                 db.execute('DELETE FROM acp_members WHERE team_id=? AND member=?', (team_id, member))
                 db.execute('DELETE FROM agy_cli_members WHERE team_id=? AND member=?', (team_id, member))
                 db.execute("""UPDATE team_messages SET delivered='canceled'
                               WHERE team_id=? AND recipient=? AND delivered IS NULL""", (team_id, member))
+                db.execute("""UPDATE team_messages SET delivered='canceled'
+                              WHERE sender_team_id=? AND sender=? AND group_id IS NOT NULL AND delivered IS NULL""",
+                           (team_id, member))
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_group_members'").fetchone():
+                    affected_groups = [
+                        r['group_id']
+                        for r in db.execute(
+                            'SELECT DISTINCT group_id FROM cross_group_members WHERE team_id=? AND member=?',
+                            (team_id, member),
+                        ).fetchall()
+                    ]
+                    db.execute('DELETE FROM cross_group_members WHERE team_id=? AND member=?', (team_id, member))
+                    for gid in affected_groups:
+                        db.execute('UPDATE cross_groups SET revision=revision+1 WHERE id=?', (gid,))
+                detached_members = []
+                detached_threads = []
                 if self.member_team(member, db) is None:
+                    detached_members.append(member)
+                    cb = db.execute('SELECT thread_id FROM codex_bindings WHERE member=?', (member,)).fetchone()
+                    if cb and cb['thread_id']:
+                        detached_threads.append(cb['thread_id'])
                     db.execute('DELETE FROM codex_bindings WHERE member=?', (member,))
                     db.execute('DELETE FROM member_controls WHERE name=?', (member,))
                 self.bump(db, team_id)
+                return {
+                    'updated': True,
+                    'detached_members': detached_members,
+                    'detached_threads': detached_threads,
+                }
             else:
                 raise ValueError('未知 Team 操作。')
         return {'updated': True}
@@ -663,6 +862,7 @@ class Teams:
     def save_member(self, db, team, body):
         team_id, member = team['id'], body.get('member')
         mode = team_mode(team)
+        non_struct = is_non_structured(mode)
         alias = short_text(body.get('name'), 48, '成员名')
         product = body.get('product')
         if product not in PRODUCT_ROLES:
@@ -670,7 +870,11 @@ class Teams:
         old = db.execute('SELECT * FROM roster WHERE team_id=? AND member=?', (team_id, member)).fetchone()
         if member and not old:
             raise Conflict('该成员已移出这个 Team。')
-        if mode == 'peer':
+        if mode == 'solo' and not old:
+            count = db.execute('SELECT COUNT(*) FROM roster WHERE team_id=?', (team_id,)).fetchone()[0]
+            if count >= 1:
+                raise Conflict('独立单成员 Team 仅允许包含一位成员。')
+        if non_struct:
             raw_note = body.get('note') if 'note' in body else body.get('responsibility')
             responsibility = optional_text(raw_note, 160, '备注')
             role = PEER_ROLE
@@ -699,7 +903,7 @@ class Teams:
                                    OR EXISTS (SELECT 1 FROM agy_cli_members WHERE member=m.name AND route IS NOT NULL))""",
                                (member,)).fetchone()
             if bound:
-                raise Conflict('这个成员已有原会话绑定。请选择相同产品，或创建新成员。')
+                raise Conflict('这个成员已有原会话绑定。请先点击「解绑会话」，再切换产品重新绑定。')
             db.execute('DELETE FROM antigravity_members WHERE team_id=? AND member=?', (team_id, member))
             db.execute('DELETE FROM acp_members WHERE team_id=? AND member=?', (team_id, member))
             db.execute('DELETE FROM agy_cli_members WHERE team_id=? AND member=?', (team_id, member))
@@ -726,6 +930,8 @@ class Teams:
                     model=excluded.model,worktree=excluded.worktree''',
                        (team_id, member, role, alias, product, responsibility, team_id,
                         next_role_rev, model, worktree))
+            if mode == 'solo' and team['name'] != alias:
+                db.execute('UPDATE teams SET name=? WHERE id=?', (alias, team_id))
         return {'updated': True, 'member': member}
 
     @staticmethod

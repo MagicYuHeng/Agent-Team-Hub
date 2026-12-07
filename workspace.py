@@ -10,14 +10,25 @@ from pathlib import Path
 from server.config_utils import (
     AGENT,
     CODEX_BLOCK,
+    NO_WINDOW,
     REPO_ROOT,
     SOURCE,
+    allowed_hub_executables,
+    assert_safe_hub_hook_command,
+    assert_safe_hub_mcp_entry,
     command,
+    console_python_executable,
     encode_json,
+    hooks_file_semantically_matches,
+    is_exact_hub_hook_command,
+    is_exact_hub_mcp_entry,
     is_managed_hook,
     mcp_config,
     read_json,
     register_hooks,
+    try_console_python_executable,
+    try_windowless_python_executable,
+    windowless_python_executable,
     write_file,
 )
 from server.global_access import (
@@ -28,7 +39,7 @@ from server.global_access import (
     configure_global_access,
     global_access_status,
 )
-from teams import Conflict, PRODUCT_ROLES, team_mode
+from teams import Conflict, PRODUCT_ROLES, is_non_structured, team_mode
 
 
 PROFILE = '.team-hub/project.json'
@@ -65,7 +76,7 @@ def sync_git_exclude(root, installing):
     try:
         proc = subprocess.run(
             ['git', '-C', str(root), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-            capture_output=True, text=True, encoding='utf-8', timeout=4,
+            capture_output=True, text=True, encoding='utf-8', timeout=4, creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -117,7 +128,7 @@ def discover_worktrees(workspace):
     try:
         proc = subprocess.run(
             ['git', '-C', str(root), 'worktree', 'list', '--porcelain'],
-            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=4,
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=4, creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         proc = None
@@ -205,6 +216,31 @@ def _detect_has_ai(root, paths, member_worktree=''):
     return (root / '.ai' / 'CURRENT.md').is_file()
 
 
+def _hook_commands_from_json(raw_bytes):
+    if not raw_bytes:
+        return set()
+    try:
+        parsed = read_json(raw_bytes)
+    except ValueError:
+        return set()
+    hooks = parsed.get('hooks')
+    if not isinstance(hooks, dict):
+        return set()
+    cmds = set()
+    for groups in hooks.values():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            entries = group.get('hooks')
+            if isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict):
+                cmd = entries[0].get('command')
+                if isinstance(cmd, str) and cmd:
+                    cmds.add(cmd)
+    return cmds
+
+
 class Projects:
     def __init__(self, store):
         self.store = store
@@ -231,15 +267,15 @@ class Projects:
                 'observed': {row['product']: row['event'] for row in db.execute(
                     'SELECT product,event FROM project_hook_events WHERE team_id=?', (team_id,))}}
 
-    def worktree_status(self, db, team):
+    def worktree_status(self, db, team, worktrees=None):
         workspace = team.get('workspace') if isinstance(team, dict) else team['workspace']
         if not workspace:
             return []
         team_id = team['id']
-        worktrees = discover_worktrees(workspace)
+        discovered = [dict(item) for item in (discover_worktrees(workspace) if worktrees is None else worktrees)]
         rows = {row['relative']: row['installed'] for row in db.execute(
             'SELECT relative,installed FROM project_files WHERE team_id=?', (team_id,))}
-        for item in worktrees:
+        for item in discovered:
             key = _rel_with_prefix(item['relative'], PROFILE)
             installed_profile = rows.get(key)
             profile_path = Path(item['path']) / PROFILE
@@ -253,7 +289,7 @@ class Projects:
                     version = 0
             item['deployed'] = bool(installed_profile is not None and version > 0)
             item['up_to_date'] = bool(item['deployed'] and version >= HOOK_SCHEMA_VERSION)
-        return worktrees
+        return discovered
 
     def observed(self, team_id, product):
         with self.store.connect() as db:
@@ -308,7 +344,7 @@ class Projects:
                         )
                         cli_delivery = pending['prompt']
             team = self.deployed_team(db, team_id, paths)
-            if not team or team_mode(team) == 'peer':
+            if not team or is_non_structured(team):
                 return {'cli_delivery': cli_delivery} if cli_delivery else {}
             if event in ('startup', 'resume', 'compact', 'clear', 'fork',
                          'SessionStart', 'UserPromptSubmit', 'PreInvocation'):
@@ -342,7 +378,7 @@ class Projects:
         return out
 
     def acp_context(self, team, member, session_id, event='prompt', paths=None):
-        if not team or team_mode(team) == 'peer':
+        if not team or is_non_structured(team):
             return {}
         team_id = team['id']
         event = event if event in ('startup', 'prompt', 'refresh') else 'prompt'
@@ -377,15 +413,15 @@ class Projects:
             'text': format_context(payload),
         }
 
-    def change(self, team_id, action, port):
+    def change(self, team_id, action, port, force_project_codex_hooks=False):
         if type(team_id) is not int or action not in ('install', 'sync', 'remove'):
             raise ValueError('请选择 Team 和操作。')
         installing = action in ('install', 'sync')
         syncing = action == 'sync'
         with self.store.connect() as db:
             team = self.store.teams.get(db, team_id)
-            if team and team_mode(team) == 'peer':
-                raise Conflict('无分工 Team 不部署工作区 Hook。')
+            if team and is_non_structured(team):
+                raise Conflict('无分工或单人 Team 不部署工作区 Hook。')
             if not team or not team['workspace']:
                 raise Conflict('请先保存工作区。')
             root = Path(team['workspace'])
@@ -426,13 +462,68 @@ class Projects:
                     if not wt_root.is_dir():
                         continue
                     wt_root = wt_root.resolve()
-                    changes = self.changes(wt_root, team, port, installing, allow_replace=(syncing or not installing))
+                    global_codex_dedupe = False
+                    if installing and not force_project_codex_hooks:
+                        ga = global_access_status(port)
+                        obs_row = db.execute(
+                            "SELECT event FROM project_hook_events WHERE team_id=0 AND product='codex_global'",
+                        ).fetchone()
+                        expected_prefix = f'{port}:{HOOK_SCHEMA_VERSION}:'
+                        observed_global = bool(
+                            obs_row
+                            and isinstance(obs_row['event'], str)
+                            and obs_row['event'].startswith(expected_prefix)
+                        )
+                        global_codex_dedupe = bool(
+                            ga.get('codex_mcp')
+                            and ga.get('codex_ticket_hook')
+                            and ga.get('codex_steer_hook')
+                            and observed_global
+                        )
+                    saved_wt_installed = {
+                        rel[len(prefix) + 1:] if (prefix and rel.startswith(prefix + '/')) else rel: vals[1]
+                        for rel, vals in saved_rows.items()
+                        if (not prefix and '/' not in rel or rel in MANAGED_FILES)
+                        or (prefix and rel.startswith(prefix + '/'))
+                    }
+                    saved_wt_before = {
+                        rel[len(prefix) + 1:] if (prefix and rel.startswith(prefix + '/')) else rel: vals[0]
+                        for rel, vals in saved_rows.items()
+                        if (not prefix and '/' not in rel or rel in MANAGED_FILES)
+                        or (prefix and rel.startswith(prefix + '/'))
+                    }
+                    changes = self.changes(
+                        wt_root, team, port, installing,
+                        allow_replace=(syncing or not installing),
+                        dedupe_codex_global=global_codex_dedupe,
+                        saved_installed=saved_wt_installed,
+                        saved_before=saved_wt_before,
+                    )
                     for path, before, after in changes:
                         relative = path.relative_to(root).as_posix()
                         active_keys.add(relative)
                         saved = saved_rows.get(relative)
                         if not installing and saved and before == saved[1]:
-                            after = saved[0]
+                            if saved[0] is None:
+                                if after is None:
+                                    after = None
+                            elif path.name.endswith('.json'):
+                                try:
+                                    before_obj = read_json(saved[0])
+                                    empty_key = (
+                                        'mcpServers' if path.name == '.mcp.json'
+                                        else 'hooks' if path.name in ('settings.local.json', 'hooks.json') and path.parent.name != '.agents'
+                                        else None
+                                    )
+                                    if empty_key and before_obj.get(empty_key) == {}:
+                                        before_obj = {k: v for k, v in before_obj.items() if k != empty_key}
+                                    after_obj = read_json(after) if after is not None else {}
+                                    if after_obj == before_obj:
+                                        after = saved[0]
+                                except ValueError:
+                                    pass
+                            else:
+                                after = saved[0]
                         if before != after:
                             if (path.read_bytes() if path.is_file() else None) != before:
                                 raise Conflict(f'文件在部署期间被修改：{path}')
@@ -445,6 +536,15 @@ class Projects:
                             elif before != after or after is not None:
                                 db.execute('INSERT INTO project_files VALUES (?,?,?,?)',
                                            (team_id, relative, before, after))
+                # Re-verify Team lifecycle and workspace atomically before committing deployment rows.
+                live_team = db.execute(
+                    'SELECT archived, mode, workspace FROM teams WHERE id=?',
+                    (team_id,),
+                ).fetchone()
+                if not live_team or live_team['archived']:
+                    raise Conflict('Team 已在部署期间归档，已回滚工作区变更。')
+                if installing and (is_non_structured(live_team) or live_team['workspace'] != str(root)):
+                    raise Conflict('Team 工作区或模式已在部署期间变更，已回滚工作区变更。')
                 if installing:
                     if syncing:
                         for old_rel in set(saved_rows) - active_keys:
@@ -461,16 +561,35 @@ class Projects:
                     sync_git_exclude(root, False)
                 db.commit()
             except (OSError, ValueError, sqlite3.Error):
+                db.rollback()
                 for path, before, after in reversed(written):
                     if (path.read_bytes() if path.is_file() else None) == after:
                         write_file(path, before)
                 raise
         return {'updated': True}
 
-    def changes(self, root, team, port, installing, allow_replace=False):
-        entry = [sys.executable, str(AGENT)]
-        launch = [*entry, 'mcp', str(port)]
-        hook = lambda name: command([*entry, 'hook', name, str(team['id']), str(port)])
+    def changes(
+        self,
+        root,
+        team,
+        port,
+        installing,
+        allow_replace=False,
+        dedupe_codex_global=False,
+        saved_installed=None,
+        saved_before=None,
+    ):
+        if installing:
+            windowless_py = windowless_python_executable()
+            codex_hook_py = console_python_executable()
+        else:
+            windowless_py = try_windowless_python_executable() or sys.executable
+            codex_hook_py = try_console_python_executable() or sys.executable
+        allowed = allowed_hub_executables()
+        launch = [windowless_py, str(AGENT), 'mcp', str(port)]
+        hook_for = lambda py_exe, name: command([py_exe, str(AGENT), 'hook', name, str(team['id']), str(port)])
+        saved_installed = saved_installed or {}
+        saved_before = saved_before or {}
         current = {}
         for relative in MANAGED_FILES:
             path = project_file(root, relative)
@@ -481,34 +600,103 @@ class Projects:
         new = {PROFILE: encode_json({
             'team_id': team['id'], 'port': port, 'version': HOOK_SCHEMA_VERSION
         }) if installing else None}
-        for path, product, events in (
+        codex_events = {
+            'SessionStart': 'startup|resume|compact|clear|fork',
+            'UserPromptSubmit': None,
+        }
+        codex_deduped_events = {
+            'PreToolUse': '^mcp__team_hub__team_(send|members|whoami)$',
+            'PostToolUse': '.*',
+            'Stop': None,
+        }
+        if not dedupe_codex_global:
+            codex_events = codex_events | codex_deduped_events
+        for path, product, events, hook_py, owner_cmds in (
             ('.claude/settings.local.json', 'claude', {
                 'SessionStart': 'startup|resume|compact|clear|fork',
                 'UserPromptSubmit': None,
-            }),
-            ('.codex/hooks.json', 'codex', {
-                'SessionStart': 'startup|resume|compact|clear|fork',
-                'UserPromptSubmit': None,
-                'PreToolUse': '^mcp__team_hub__team_(send|members|whoami)$',
-                'PostToolUse': '.*',
-                'Stop': None,
-            }),
+            }, windowless_py, allowed),
+            ('.codex/hooks.json', 'codex', codex_events, codex_hook_py, (codex_hook_py,) if installing else allowed),
         ):
+            runner = hook_for(hook_py, product)
+            if path == '.codex/hooks.json' and installing and hooks_file_semantically_matches(
+                current[path],
+                events,
+                runner,
+                product,
+                team['id'],
+                port,
+                expected_command=owner_cmds,
+                forbidden_events=codex_deduped_events.keys() if dedupe_codex_global else None,
+            ):
+                new[path] = current[path]
+                continue
             settings = read_json(current[path])
-            register_hooks(settings, events, hook(product), installing, product=product, team_id=team['id'])
+            owned_cmds = set()
+            if allow_replace and saved_installed.get(path) is not None and current[path] == saved_installed.get(path):
+                diff_cmds = _hook_commands_from_json(saved_installed.get(path)) - _hook_commands_from_json(saved_before.get(path))
+                owned_cmds = {
+                    c for c in diff_cmds
+                    if is_exact_hub_hook_command(c, AGENT, product, team['id'], port=port, expected_command=owner_cmds)
+                }
+            register_hooks(
+                settings,
+                events,
+                runner,
+                installing,
+                product=product,
+                team_id=team['id'],
+                port=port,
+                expected_command=owner_cmds,
+                owned_commands=owned_cmds,
+            )
+            if path == '.codex/hooks.json' and installing and dedupe_codex_global:
+                register_hooks(
+                    settings,
+                    codex_deduped_events,
+                    runner,
+                    False,
+                    product=product,
+                    team_id=team['id'],
+                    port=port,
+                    expected_command=owner_cmds,
+                    owned_commands=owned_cmds,
+                )
             new[path] = encode_json(settings) if settings else None
         path = '.agents/hooks.json'
         settings = read_json(current[path])
-        ag_handler = [{'type': 'command', 'command': hook('antigravity'), 'timeout': 4}]
+        ag_handler = [{'type': 'command', 'command': hook_for(windowless_py, 'antigravity'), 'timeout': 4}]
         managed = {'SessionStart': ag_handler, 'PreInvocation': ag_handler}
-        if 'team-hub' in settings and settings['team-hub'] != managed:
+        if 'team-hub' in settings:
             existing_ag = settings['team-hub']
             ag_cmds = [
                 h.get('command') for group in (existing_ag.values() if isinstance(existing_ag, dict) else [])
                 for h in (group if isinstance(group, list) else []) if isinstance(h, dict)
             ]
-            if not (allow_replace and ag_cmds and all(is_managed_hook(c, 'antigravity', team['id']) for c in ag_cmds)):
-                raise Conflict(f'Antigravity 已有同名 Hook 或配置段已被修改：{root}')
+            for c in ag_cmds:
+                assert_safe_hub_hook_command(c, AGENT, 'antigravity', team['id'], port=port, expected_command=allowed)
+            if existing_ag != managed:
+                exact_owner = (
+                    isinstance(existing_ag, dict)
+                    and set(existing_ag.keys()) <= {'SessionStart', 'PreInvocation'}
+                    and bool(ag_cmds)
+                    and all(
+                        is_exact_hub_hook_command(
+                            c, AGENT, 'antigravity', team['id'], port=port, expected_command=allowed,
+                        )
+                        for c in ag_cmds
+                    )
+                    and all(
+                        set(h.keys()) <= {'type', 'command', 'timeout'}
+                        for group in existing_ag.values() if isinstance(group, list)
+                        for h in group if isinstance(h, dict)
+                    )
+                )
+                snapshot_match = bool(
+                    allow_replace and saved_installed.get(path) is not None and current[path] == saved_installed.get(path)
+                )
+                if not (exact_owner or snapshot_match):
+                    raise Conflict(f'Antigravity 已有同名 Hook 或配置段已被修改：{root}')
         if installing:
             settings['team-hub'] = managed
         else:
@@ -517,14 +705,28 @@ class Projects:
         settings = read_json(current[CLAUDE_PROJECT])
         servers = settings.setdefault('mcpServers', {})
         desktop = SOURCE / 'probes' / 'desktop_inbox.py'
-        managed = {'type': 'stdio', 'command': sys.executable, 'args': [str(desktop), str(port)]}
-        if 'team-hub' in servers and servers['team-hub'] != managed:
+        managed = {'type': 'stdio', 'command': windowless_py, 'args': [str(desktop), str(port)]}
+        if 'team-hub' in servers:
             existing_mcp = servers['team-hub']
-            is_old_hub = (isinstance(existing_mcp, dict)
-                          and isinstance(existing_mcp.get('args'), list)
-                          and any('desktop_inbox.py' in str(a) for a in existing_mcp['args']))
-            if not (allow_replace and is_old_hub):
-                raise Conflict(f'Claude Code 已有同名 MCP 服务或配置段已被修改：{root}')
+            assert_safe_hub_mcp_entry(
+                existing_mcp,
+                desktop,
+                expected_args_tail=[str(port)],
+                expected_command=allowed,
+            )
+            if existing_mcp != managed:
+                is_exact = is_exact_hub_mcp_entry(
+                    existing_mcp,
+                    desktop,
+                    expected_args_tail=[str(port)],
+                    expected_command=allowed,
+                )
+                snapshot_match = bool(
+                    allow_replace and saved_installed.get(CLAUDE_PROJECT) is not None
+                    and current[CLAUDE_PROJECT] == saved_installed.get(CLAUDE_PROJECT)
+                )
+                if not (is_exact or snapshot_match):
+                    raise Conflict(f'Claude Code 已有同名 MCP 服务或配置段已被修改：{root}')
         if installing:
             existing = any(key != 'team-hub' and isinstance(value, dict) and port == 58767
                            and len(value.get('args', [])) == 1
@@ -537,5 +739,12 @@ class Projects:
         if not servers:
             settings.pop('mcpServers', None)
         new[CLAUDE_PROJECT] = encode_json(settings) if settings else None
-        new[CODEX_CONFIG] = mcp_config(current[CODEX_CONFIG], launch, installing, allow_replace=allow_replace)
+        new[CODEX_CONFIG] = mcp_config(
+            current[CODEX_CONFIG],
+            launch,
+            installing,
+            allow_replace=allow_replace,
+            saved_installed=saved_installed.get(CODEX_CONFIG),
+            expected_commands=allowed,
+        )
         return [(project_file(root, path), current[path], new[path]) for path in MANAGED_FILES]

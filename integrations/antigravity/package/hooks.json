@@ -1,0 +1,11 @@
+{
+  "team-hub-cli-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python ./cli_stop_hook.py",
+        "timeout": 2
+      }
+    ]
+  }
+}

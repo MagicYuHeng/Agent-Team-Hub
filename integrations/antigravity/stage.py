@@ -3,7 +3,9 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import shlex
 from shutil import copyfile
 import subprocess
 
@@ -61,6 +63,33 @@ def upgrade(text):
     return text
 
 
+def _windowless_python(py_cmd):
+    if os.name != 'nt':
+        return py_cmd
+    if os.environ.get('TEAM_HUB_NO_PYTHONW', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+        return py_cmd
+    exe_path = Path(py_cmd)
+    if not exe_path.is_absolute() or exe_path.name.lower() not in ('python.exe', 'pythonw.exe'):
+        return py_cmd
+    if exe_path.name.lower() == 'pythonw.exe':
+        return py_cmd
+    sibling = exe_path.with_name('pythonw.exe')
+    if os.path.islink(sibling):
+        if not sibling.exists():
+            return py_cmd
+        try:
+            if (
+                sibling.resolve().name.lower() != 'pythonw.exe'
+                or os.path.normcase(str(sibling.resolve().parent)) != os.path.normcase(str(exe_path.resolve().parent))
+            ):
+                return py_cmd
+        except OSError:
+            return py_cmd
+    elif not sibling.is_file():
+        return py_cmd
+    return str(sibling)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('installed', type=Path)
@@ -70,7 +99,7 @@ if __name__ == '__main__':
     destination = args.destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)
     base = {}
-    for relative in ('team_relay.py', 'mcp_server.py', 'dist/app.html'):
+    for relative in ('team_relay.py', 'mcp_server.py', 'dist/app.html', 'cli_stop_hook.py', 'hooks.json'):
         path = args.installed / relative
         base[relative] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
     server_bytes = (args.installed / 'mcp_server.py').read_bytes()
@@ -80,6 +109,29 @@ if __name__ == '__main__':
     compile(server, 'mcp_server.py', 'exec')
     (destination / 'mcp_server.py').write_text(server, encoding='utf-8', newline='\n')
     copyfile(SOURCE / 'team_relay.py', destination / 'team_relay.py')
+    copyfile(PACKAGE / 'cli_stop_hook.py', destination / 'cli_stop_hook.py')
+    compile((destination / 'cli_stop_hook.py').read_text(encoding='utf-8'), 'cli_stop_hook.py', 'exec')
+    py_cmd = 'python'
+    installed_mcp = args.installed / 'mcp_config.json'
+    if installed_mcp.is_file():
+        try:
+            mcp_data = json.loads(installed_mcp.read_text(encoding='utf-8-sig'))
+            relay_cmd = ((mcp_data.get('mcpServers') or {}).get('relay') or {}).get('command')
+            if isinstance(relay_cmd, str) and relay_cmd.strip():
+                py_cmd = relay_cmd.strip()
+        except (OSError, ValueError):
+            pass
+    hook_py = _windowless_python(py_cmd)
+    if os.name == 'nt':
+        hook_cmd = subprocess.list2cmdline([hook_py.replace('\\', '/'), './cli_stop_hook.py'])
+    else:
+        hook_cmd = shlex.join([hook_py, './cli_stop_hook.py'])
+    hooks_payload = {
+        'team-hub-cli-stop': {
+            'Stop': [{'type': 'command', 'command': hook_cmd, 'timeout': 2}],
+        },
+    }
+    (destination / 'hooks.json').write_text(json.dumps(hooks_payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
     copyfile(args.installed / 'relay_config.json', destination / 'relay_config.json')
     for name in ('plugin.json', 'mcp_config.json'):
         copyfile(PACKAGE / name, destination / name)

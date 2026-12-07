@@ -9,7 +9,7 @@ from shutil import copy2
 import uuid
 
 
-FILES = (Path('team_relay.py'), Path('mcp_server.py'), Path('dist/app.html'))
+FILES = (Path('team_relay.py'), Path('mcp_server.py'), Path('dist/app.html'), Path('cli_stop_hook.py'), Path('hooks.json'))
 
 
 def replace_bytes(target, content):

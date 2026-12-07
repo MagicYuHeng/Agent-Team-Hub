@@ -49,8 +49,12 @@ export function renderMessages(team) {
       const sum = el('summary', 'msg-summary');
       const statusClass = (rec.status === 'delivered' || rec.status === 'accepted') ? 'tag-soft tag-ok'
         : isPendingStatus(rec.status) ? 'tag-soft tag-warn' : 'tag-soft';
+      const fromText = rec.sender_team ? `${rec.sender_team} / ${rec.sender}` : rec.sender;
+      const routeText = rec.group_name
+        ? `[跨队·${rec.group_name}] ${fromText} → ${rec.recipient}`
+        : `${fromText} → ${rec.recipient}`;
       sum.append(
-        el('span', 'msg-route', `${rec.sender} → ${rec.recipient}`),
+        el('span', 'msg-route', routeText),
         el('span', 'msg-preview', (rec.body || '').replace(/\s+/g, ' ').slice(0, 80)),
         el('span', statusClass, STATUS_LABELS[rec.status] || rec.status),
       );
@@ -143,6 +147,7 @@ export function initMessagesEvents({ refresh }) {
       toast('暂无可发送成员', 'warn');
       return;
     }
+    delete byId('send-msg-form').dataset.groupId;
     setSelectOptions(byId('send-msg-to'), team.members.map(m => [m.name, `${m.name} (${PRODUCTS[m.product] || m.product})`]));
     byId('send-msg-body').value = '';
     byId('send-msg-error').textContent = '';
@@ -152,13 +157,23 @@ export function initMessagesEvents({ refresh }) {
 
   byId('send-msg-form').addEventListener('submit', async event => {
     event.preventDefault();
+    const form = event.currentTarget;
+    const rawGroupId = form.dataset.groupId;
+    const groupId = rawGroupId ? Number(rawGroupId) : null;
     const team = currentTeam();
-    if (!team) return;
+    if (!groupId && !team) return;
     const btn = event.submitter;
     btn.disabled = true;
     byId('send-msg-error').textContent = '';
     try {
-      await api('/control/message/send', { team_id: team.id, to: byId('send-msg-to').value, text: byId('send-msg-body').value });
+      const payload = {
+        to: byId('send-msg-to').value,
+        text: byId('send-msg-body').value,
+      };
+      if (groupId) payload.group_id = groupId;
+      else payload.team_id = team.id;
+      await api('/control/message/send', payload);
+      delete form.dataset.groupId;
       byId('send-msg-dialog').close();
       await refreshFn();
       toast('消息已入队');

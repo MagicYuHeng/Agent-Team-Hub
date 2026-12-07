@@ -538,6 +538,75 @@ class ClientsAndHooksTest(HubTestCase):
         self.assertIn('CLI-HOOK-FALLBACK-02', injected)
         self.assertIsNone(self.api('/agy-cli/poll', {'route': cli_route})['delivery'])
 
+        # Layer 1: bind/restore instructions explicitly require IsDaemon=true and immediate re-arm.
+        self.assertIn('IsDaemon=true', bind_data['instruction'])
+        self.assertIn('IsDaemon=true', captured[4][1]['instruction'])
+
+        # Layer 2: /agy-cli/heartbeat refreshes last_seen without consuming queued messages.
+        self.api('/antigravity/send', {'route': app_route, 'to': 'CLI-终端', 'text': 'CLI-STOP-UNREAD-03', 'request_id': str(uuid.uuid4())}, 202)
+        with self.store.connect() as db:
+            db.execute('UPDATE agy_cli_members SET last_seen=0 WHERE route=?', (cli_route,))
+        self.assertEqual(self.api('/agy-cli/heartbeat', {'route': cli_route}), {'bound': True})
+        self.assertEqual(self.api('/agy-cli/heartbeat', {'route': 'nonexistent-route'}), {'bound': False})
+        ctrl_cli = next(
+            m for t in self.api('/control')['teams'] if t['id'] == team_id
+            for m in t['members'] if m['name'] == 'CLI-终端'
+        )
+        self.assertTrue(ctrl_cli['online'])
+
+        # Layer 3: Unread-message-only Stop hook (plugin cli_stop_hook.py & project_agent.py).
+        stop_script = repo_root / 'integrations' / 'antigravity' / 'package' / 'cli_stop_hook.py'
+        stop_env = env | {'TEAM_HUB_URL': f'http://127.0.0.1:{port}'}
+        # Guard 1: continuationActive=True must immediately return {} without claiming message.
+        g1 = subprocess.run(
+            [sys.executable, str(stop_script)],
+            input=json.dumps({'conversationId': cli_conv, 'continuationActive': True, 'terminationReason': 'NO_TOOL_CALL'}),
+            text=True, capture_output=True, encoding='utf-8', env=stop_env, check=True,
+        )
+        self.assertEqual(json.loads(g1.stdout), {})
+        # Guard 2: terminationReason != NO_TOOL_CALL must return {} without claiming message.
+        g2 = subprocess.run(
+            [sys.executable, str(stop_script)],
+            input=json.dumps({'conversationId': cli_conv, 'continuationActive': False, 'terminationReason': 'USER_CANCELED'}),
+            text=True, capture_output=True, encoding='utf-8', env=stop_env, check=True,
+        )
+        self.assertEqual(json.loads(g2.stdout), {})
+        # Guard 3: Unbound / non-CLI session returns {}.
+        g3 = subprocess.run(
+            [sys.executable, str(stop_script)],
+            input=json.dumps({'conversationId': str(uuid.uuid4()), 'continuationActive': False, 'terminationReason': 'NO_TOOL_CALL'}),
+            text=True, capture_output=True, encoding='utf-8', env=stop_env, check=True,
+        )
+        self.assertEqual(json.loads(g3.stdout), {})
+        # Active unread message: Stop hook returns decision=continue and marks accepted.
+        s1 = subprocess.run(
+            [sys.executable, str(stop_script)],
+            input=json.dumps({'conversationId': cli_conv, 'continuationActive': False, 'terminationReason': 'NO_TOOL_CALL'}),
+            text=True, capture_output=True, encoding='utf-8', env=stop_env, check=True,
+        )
+        s1_out = json.loads(s1.stdout)
+        self.assertEqual(s1_out['decision'], 'continue')
+        self.assertIn('CLI-STOP-UNREAD-03', s1_out['reason'])
+        self.assertIn('IsDaemon=true', s1_out['reason'])
+        # Empty inbox afterwards: Stop hook returns {} (zero extra model calls when idle/no unread!).
+        s2 = subprocess.run(
+            [sys.executable, str(stop_script)],
+            input=json.dumps({'conversationId': cli_conv, 'continuationActive': False, 'terminationReason': 'NO_TOOL_CALL'}),
+            text=True, capture_output=True, encoding='utf-8', env=stop_env, check=True,
+        )
+        self.assertEqual(json.loads(s2.stdout), {})
+        # Offline Hub fails fast (<2.5s) returning {}.
+        import time as _time
+        t0 = _time.monotonic()
+        off_env = env | {'TEAM_HUB_URL': 'http://127.0.0.1:1'}
+        s_off = subprocess.run(
+            [sys.executable, str(stop_script)],
+            input=json.dumps({'conversationId': cli_conv, 'continuationActive': False, 'terminationReason': 'NO_TOOL_CALL'}),
+            text=True, capture_output=True, encoding='utf-8', env=off_env, check=True,
+        )
+        self.assertEqual(json.loads(s_off.stdout), {})
+        self.assertLess(_time.monotonic() - t0, 2.5)
+
     def test_codex_bind_and_reservation_interleaving_under_members_lock(self):
         from unittest import mock
         import codex_native
@@ -906,6 +975,161 @@ class ClientsAndHooksTest(HubTestCase):
                 os.environ.pop('CODEX_HOME', None)
             else:
                 os.environ['CODEX_HOME'] = old_codex_home
+
+    def test_codex_online_status_via_mcp_heartbeat_and_active_hook(self):
+        import io
+        import time as _time
+        import project_agent
+
+        team_id = self.api('/control/team', {'action': 'create', 'name': 'Codex-Online', 'mode': 'peer'})['team_id']
+        m_codex = self.api('/control/team', {'action': 'member', 'team_id': team_id, 'name': 'Codex-Live', 'product': 'codex'})['member']
+        m_ag = self.api('/control/team', {'action': 'member', 'team_id': team_id, 'name': 'AG-Viewer', 'product': 'antigravity'})['member']
+        ag_code = self.api('/control/antigravity', {'team_id': team_id, 'member': m_ag})['code']
+        ag_route = self.api('/antigravity/bind', {'instance': str(uuid.uuid4()), 'code': ag_code})['route']
+
+        codex_home = self.root / 'codex-home-online'
+        sess_dir = codex_home / 'sessions' / '2026' / '12' / '05'
+        sess_dir.mkdir(parents=True)
+        tid = str(uuid.uuid4())
+        rollout = sess_dir / f'rollout-2026-12-05T00-00-00-{tid}.jsonl'
+        rollout_text = json.dumps({'type': 'session_meta', 'payload': {'id': tid}}) + '\n'
+        rollout.write_text(rollout_text, encoding='utf-8')
+
+        def codex_online_states():
+            ctrl_teams = {t['id']: t for t in self.api('/control')['teams']}
+            ctrl_slot = next(m for m in ctrl_teams[team_id]['members'] if m['name'] == 'Codex-Live')
+            roster_res = self.api('/antigravity/roster', {'route': ag_route})
+            roster_slot = next(m for m in roster_res['members'] if m['name'] == 'Codex-Live')
+            return ctrl_slot['online'], roster_slot['online']
+
+        old_codex_home = os.environ.get('CODEX_HOME')
+        os.environ['CODEX_HOME'] = str(codex_home)
+        try:
+            self.api('/control/codex-bind', {'member': m_codex, 'thread_id': tid})
+
+            # 1. Bound Codex with no MCP heartbeat and no active hook is strictly False (never None).
+            self.assertEqual(codex_online_states(), (False, False))
+
+            # 2. Sending /project/heartbeat flips online to True in both /control and team_members.
+            self.assertEqual(self.api('/project/heartbeat', {'product': 'codex'}), {'ok': True})
+            self.assertEqual(codex_online_states(), (True, True))
+
+            # 3. Missing rollout file forces online False even when MCP heartbeat is fresh.
+            rollout.unlink()
+            self.assertEqual(codex_online_states(), (False, False))
+            rollout.write_text(rollout_text, encoding='utf-8')
+            self.assertEqual(codex_online_states(), (True, True))
+
+            # 4. Expired MCP heartbeat (>35s) drops online back to False.
+            self.server.codex_mcp_last_seen = _time.monotonic() - 40.0
+            self.assertEqual(codex_online_states(), (False, False))
+
+            # 5. Active Hook turn keeps bound Codex online, then Stop(stop_hook_active=True) clears it.
+            self.server.note_codex_hook(tid, 'PostToolUse')
+            self.assertEqual(codex_online_states(), (True, True))
+            self.server.note_codex_hook(tid, 'Stop', stop_active=True)
+            self.assertEqual(codex_online_states(), (False, False))
+
+            # 6. Running project_agent.mcp() sends live heartbeat on startup and exits cleanly on stdin EOF.
+            self.server.codex_mcp_last_seen = 0.0
+            env_patch = {'TEAM_HUB_TOKEN': TOKEN}
+            fake_in = io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+            fake_out = io.StringIO()
+            with patch.dict(os.environ, env_patch), patch.object(sys, 'stdin', fake_in), patch.object(sys, 'stdout', fake_out):
+                project_agent.mcp(self.server.server_port, heartbeat_interval=0.2)
+            # Allow brief moment for daemon startup heartbeat HTTP request to complete if still in flight.
+            for _ in range(40):
+                if codex_online_states() == (True, True):
+                    break
+                _time.sleep(0.025)
+            self.assertEqual(codex_online_states(), (True, True))
+            self.assertIn('"id": 1', fake_out.getvalue())
+        finally:
+            if old_codex_home is None:
+                os.environ.pop('CODEX_HOME', None)
+            else:
+                os.environ['CODEX_HOME'] = old_codex_home
+
+    def test_claude_desktop_defers_pipe_write_until_session_idle(self):
+        import time as _time
+        import probes.desktop_member as dm
+
+        team, _ = self.team('Claude-Idle-Guard')
+        seat = self.member(team, '开发队员', 'claude')
+        sender = self.member(team, '审阅员', 'antigravity')
+        ag_code = self.api('/control/antigravity', {'team_id': team, 'member': sender})['code']
+        ag_route = self.api('/antigravity/bind', {'instance': str(uuid.uuid4()), 'code': ag_code})['route']
+        bind_code = self.api('/control/rebind', {'member': seat})['code']
+
+        claude_home = self.root / 'claude-config-idle'
+        proj_dir = claude_home / 'projects' / 'demo-proj'
+        proj_dir.mkdir(parents=True)
+        session_id = str(uuid.uuid4())
+        session_file = proj_dir / f'{session_id}.jsonl'
+
+        def write_records(records, age_seconds=2.0):
+            session_file.write_text(
+                '\n'.join(json.dumps(r, ensure_ascii=False) for r in records) + '\n',
+                encoding='utf-8',
+            )
+            ts = _time.time() - age_seconds
+            os.utime(session_file, (ts, ts))
+
+        # 1. Busy session (mid-turn tool_use + trailing metadata/sidechain noise) -> must defer write_inbox.
+        write_records([
+            {'type': 'user', 'isSidechain': False, 'message': {'role': 'user', 'content': 'start'}},
+            {'type': 'assistant', 'isSidechain': False, 'message': {'role': 'assistant', 'stop_reason': 'tool_use'}},
+            {'type': 'last-prompt'},
+            {'type': 'assistant', 'isSidechain': True, 'message': {'role': 'assistant', 'stop_reason': 'end_turn'}},
+        ], age_seconds=2.0)
+        self.assertEqual(dm.claude_session_state(session_file), 'busy')
+
+        written = []
+        env = {
+            'TEAM_HUB_TOKEN': TOKEN,
+            'CLAUDE_CONFIG_DIR': str(claude_home),
+            'CLAUDE_CODE_SESSION_ID': session_id,
+            'CLAUDE_CODE_MESSAGING_SOCKET': r'\\.\pipe\claude-idle-test',
+            'CLAUDE_CODE_MESSAGING_TOKEN': 'pipe-secret',
+        }
+        with patch.dict(os.environ, env), patch.object(dm, 'write_inbox', side_effect=lambda *a: written.append(a)):
+            member = dm.DesktopMember(self.server.server_port)
+            member.runner_started = True  # drive sync() deterministically without background poll thread
+            self.assertTrue(member.bind(seat, bind_code)['bound'])
+            self.api('/antigravity/send', {
+                'route': ag_route, 'to': '开发队员', 'text': 'WAIT-UNTIL-IDLE-01', 'request_id': str(uuid.uuid4()),
+            }, 202)
+
+            # While busy, sync() leaves message queued in Hub and does not write the named pipe.
+            member.sync()
+            self.assertEqual(written, [])
+            with self.store.connect() as db:
+                self.assertIsNone(db.execute('SELECT delivered FROM team_messages WHERE recipient=?', (seat,)).fetchone()[0])
+
+            # 2. Freshly finished turn (<0.6s settle window) still waits one tick before writing.
+            write_records([
+                {'type': 'assistant', 'isSidechain': False, 'message': {'role': 'assistant', 'stop_reason': 'end_turn'}},
+                {'type': 'system', 'subtype': 'stop_hook_summary', 'isSidechain': False},
+            ], age_seconds=0.05)
+            self.assertEqual(dm.claude_session_state(session_file), 'busy')
+            member.sync()
+            self.assertEqual(written, [])
+
+            # 3. Once settled (>=0.6s after end_turn / stop_hook_summary), sync() writes pipe and marks accepted.
+            ts_settled = _time.time() - 2.0
+            os.utime(session_file, (ts_settled, ts_settled))
+            self.assertEqual(dm.claude_session_state(session_file), 'idle')
+            member.sync()
+            self.assertEqual(len(written), 1)
+            self.assertIn('WAIT-UNTIL-IDLE-01', written[0][3])
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE recipient=?', (seat,)).fetchone()[0], 'accepted')
+
+            # 4. Stale busy file (>120s without writes) falls back to 'idle' so delivery never deadlocks.
+            write_records([
+                {'type': 'api-request'},
+            ], age_seconds=200.0)
+            self.assertEqual(dm.claude_session_state(session_file), 'idle')
 
 if __name__ == '__main__':
     unittest.main()

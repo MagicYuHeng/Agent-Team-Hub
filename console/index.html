@@ -19,9 +19,30 @@
           <span>Team Hub</span>
         </div>
 
-        <div id="team-switcher" class="team-switcher" hidden>
-          <label class="sr-only" for="team-choice">当前团队</label>
-          <select id="team-choice" aria-label="切换团队"></select>
+        <div id="team-switcher" class="team-switcher">
+          <div class="switcher-wrap">
+            <button id="switcher-trigger" type="button" class="switcher-trigger" hidden
+                    aria-haspopup="dialog" aria-expanded="false" aria-controls="switcher-popover">
+              <span id="switcher-trigger-badge" class="tag-soft">分工</span>
+              <span id="switcher-trigger-name" class="switcher-trigger-name">加载中…</span>
+              <kbd class="switcher-kbd" aria-hidden="true">Ctrl+K</kbd>
+              <svg class="switcher-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </button>
+            <div id="switcher-popover" class="switcher-popover" hidden>
+              <div class="switcher-search-wrap">
+                <input id="switcher-search" type="search" role="combobox" autocomplete="off" spellcheck="false"
+                       aria-label="搜索 Team 或跨队讨论组" aria-expanded="false" aria-controls="switcher-list" aria-autocomplete="list"
+                       placeholder="搜索 Team、跨队讨论组或工作区…">
+              </div>
+              <div id="switcher-list" class="switcher-list" role="listbox" aria-label="Team 与跨队讨论组列表"></div>
+              <div class="switcher-footer">
+                <button id="switcher-new-team" type="button" class="btn-ghost btn-sm">＋ 新建 Team</button>
+                <button id="switcher-new-group" type="button" class="btn-tint btn-sm">＋ 新建跨队讨论组</button>
+              </div>
+            </div>
+          </div>
           <button id="open-create-team" type="button" class="btn-ghost btn-sm">新建</button>
         </div>
 
@@ -35,7 +56,7 @@
       </div>
 
       <div class="topbar-right">
-        <span id="connection" class="conn-pill" data-state="locked">未解锁</span>
+        <span id="connection" class="conn-pill" data-state="down">连接中…</span>
         <button id="theme-toggle" type="button" class="btn-icon-text" aria-label="切换浅色或深色主题" title="切换浅色 / 深色">
           <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"></circle>
@@ -46,37 +67,32 @@
           </svg>
           <span id="theme-label">深色</span>
         </button>
-        <button id="lock" type="button" class="btn-ghost btn-sm" hidden>锁定</button>
       </div>
     </div>
   </header>
+
+  <div id="offline-banner" class="alert-bar offline-bar" role="alert" hidden>
+    <div class="alert-bar-inner">
+      <span id="offline-banner-text">连不上本机 Hub，请确认服务已启动</span>
+      <form id="bearer-fallback-form" class="inline-row" hidden>
+        <label class="sr-only" for="bearer-fallback-input">TEAM_HUB_TOKEN</label>
+        <input id="bearer-fallback-input" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 TEAM_HUB_TOKEN">
+        <button type="submit" class="btn-primary btn-sm">连接</button>
+      </form>
+      <button id="offline-retry-btn" type="button" class="btn-ghost btn-sm">重试连接</button>
+    </div>
+  </div>
 
   <div id="external-alert-bar" class="alert-bar" role="status" hidden>
     <div class="alert-bar-inner" id="external-alert-content"></div>
   </div>
 
   <main id="main" class="shell">
-    <section id="unlock" class="unlock-card" aria-labelledby="unlock-title">
-      <h1 id="unlock-title">连接 Team Hub</h1>
-      <p class="subtext">输入本机 <code>TEAM_HUB_TOKEN</code> 解锁管理台。运行 <code>Open-Console.ps1</code> 可自动携带令牌打开。</p>
-      <form id="auth" class="stack">
-        <div class="field">
-          <label for="token">令牌</label>
-          <div class="inline-row">
-            <input id="token" type="password" required autocomplete="off" spellcheck="false"
-                   placeholder="粘贴 TEAM_HUB_TOKEN" aria-describedby="auth-error">
-            <button type="submit" class="btn-primary">连接</button>
-          </div>
-          <p id="auth-error" class="field-error" role="alert"></p>
-        </div>
-      </form>
-    </section>
-
-    <div id="dashboard" hidden>
+    <div id="dashboard">
       <section id="empty-state" class="empty-card empty-onboard" hidden>
         <h1>开始使用 Team Hub</h1>
-        <p class="subtext">在本机连接 Antigravity、AGY CLI、AGY ACP、Claude Code 与 Codex 原会话协同工作。选择一种团队模式创建你的第一个 Team：</p>
-        <div class="onboard-grid">
+        <p class="subtext">在本机连接 Antigravity、AGY CLI、AGY ACP、Claude Code 与 Codex 原会话协同工作。选择一种协作形态开始：</p>
+        <div class="onboard-grid onboard-grid-3">
           <div class="onboard-option">
             <div class="onboard-head">
               <strong>分工 Team</strong>
@@ -93,8 +109,16 @@
             <p class="muted-label">不绑定工作区、不注入团队身份，适合多个独立项目的会话直接平级联调沟通。</p>
             <button id="empty-create-peer" type="button" class="btn-ghost btn-sm">创建无分工 Team</button>
           </div>
+          <div class="onboard-option">
+            <div class="onboard-head">
+              <strong>跨队讨论组</strong>
+              <span class="tag-soft tag-group">多团队对齐</span>
+            </div>
+            <p class="muted-label">从已有 Team 勾选指定成员或添加独立单成员，搭建轻量跨队需求对齐群，不改写任何原团队分工与工作区。</p>
+            <button id="empty-create-group" type="button" class="btn-tint btn-sm">创建跨队讨论组</button>
+          </div>
         </div>
-        <p class="onboard-steps muted-label">流程：1. 创建 Team → 2. 部署工作区 Hook（或配置跨项目全局接入）→ 3. 新增成员并绑定原会话。提示：Codex 首次部署 Hook 后需在客户端设置中手动审批信任一次。</p>
+        <p class="onboard-steps muted-label">流程：1. 创建 Team 或跨队讨论组 → 2. 部署工作区 Hook（或配置跨项目全局接入）→ 3. 新增成员并绑定原会话。提示：Codex 首次部署 Hook 后需在客户端设置中手动审批信任一次。</p>
       </section>
 
       <div id="workspace-shell" hidden>
@@ -414,7 +438,7 @@
                 </div>
                 <div class="field">
                   <label for="git-author-email">作者邮箱</label>
-                  <input id="git-author-email" maxlength="160" autocomplete="off" placeholder="id+user@users.noreply.github.com">
+                  <input id="git-author-email" maxlength="160" autocomplete="off">
                 </div>
                 <div id="git-identity-saved" class="saved-identity-bar">
                   <span id="git-identity-current" class="muted-label">当前未配置 Git 提交身份</span>
@@ -497,6 +521,59 @@
           </details>
         </section>
       </div>
+
+      <!-- Cross-Team Discussion Group Shell -->
+      <div id="group-shell" hidden>
+        <div class="tab-strip">
+          <nav class="tabs" id="group-tabs" role="tablist" aria-label="跨队讨论组视图">
+            <button id="tab-group-members" type="button" role="tab" aria-selected="true" aria-controls="panel-group-members" data-group-tab="group-members">
+              成员编排 <span id="badge-group-members" class="tab-num">0</span>
+            </button>
+            <button id="tab-group-messages" type="button" role="tab" aria-selected="false" aria-controls="panel-group-messages" data-group-tab="group-messages">
+              跨队消息 <span id="badge-group-queued" class="tab-dot" hidden>0</span>
+            </button>
+            <span id="group-tab-indicator" class="tab-indicator" aria-hidden="true"></span>
+          </nav>
+          <p id="active-group-note" class="workspace-crumb"></p>
+        </div>
+
+        <section id="panel-group-members" class="tab-panel" role="tabpanel" aria-labelledby="tab-group-members">
+          <div class="section-bar">
+            <div class="title-with-badge">
+              <h2 id="active-group-name">跨队讨论组</h2>
+              <span class="tag-soft tag-group">跨队讨论组</span>
+              <button id="group-edit-btn" type="button" class="btn-ghost btn-sm">编辑</button>
+            </div>
+            <div class="btn-group">
+              <div class="menu-anchor">
+                <button id="group-add-team-btn" type="button" class="btn-primary btn-sm" aria-haspopup="menu" aria-expanded="false" aria-controls="group-add-menu">添加团队 / 单成员</button>
+                <div id="group-add-menu" class="popover-menu" hidden></div>
+              </div>
+              <button id="group-archive-btn" type="button" class="btn-danger-ghost btn-sm">解散讨论组</button>
+            </div>
+          </div>
+
+          <div id="group-teams-empty" class="empty-inline" hidden>
+            <p>还没有拉入任何团队或单成员。点下方按钮从已有 Team 挑选，或直接添加一个独立单成员。</p>
+            <button id="group-empty-add-team" type="button" class="btn-primary btn-sm">添加团队 / 单成员</button>
+          </div>
+          <div id="group-teams-list" class="group-teams-stack"></div>
+        </section>
+
+        <section id="panel-group-messages" class="tab-panel" role="tabpanel" aria-labelledby="tab-group-messages" hidden>
+          <div class="section-bar">
+            <div class="mini-seg" role="group" aria-label="按跨队消息状态筛选">
+              <button type="button" class="mini-seg-btn active" data-group-filter="all">全部</button>
+              <button type="button" class="mini-seg-btn" data-group-filter="pending">待送达</button>
+              <button type="button" class="mini-seg-btn" data-group-filter="accepted">已送达</button>
+              <button type="button" class="mini-seg-btn" data-group-filter="issue">异常/取消</button>
+            </div>
+            <button id="open-group-send-msg" type="button" class="btn-primary btn-sm">发跨队消息</button>
+          </div>
+          <div id="group-messages-empty" class="empty-inline" hidden>暂无跨队消息</div>
+          <div id="group-messages-list" class="message-list"></div>
+        </section>
+      </div>
     </div>
   </main>
 
@@ -517,12 +594,12 @@
       </div>
       <div class="field">
         <label for="new-team-name">名称 <span class="req">*</span></label>
-        <input id="new-team-name" required maxlength="60" autocomplete="off" placeholder="my-project-team">
+        <input id="new-team-name" required maxlength="60" autocomplete="off">
       </div>
       <div id="new-team-workspace-field" class="field">
         <label for="new-team-workspace">总工作区路径 <span class="req">*</span></label>
         <input id="new-team-workspace" required maxlength="1000" autocomplete="off" spellcheck="false"
-               placeholder="C:\Projects\my-app">
+               placeholder="总工作区绝对路径">
       </div>
       <p id="create-team-error" class="field-error" role="alert"></p>
       <div class="dialog-actions">
@@ -542,7 +619,7 @@
       <div class="two-col">
         <div class="field">
           <label for="m-name">成员名 <span class="req">*</span></label>
-          <input id="m-name" required maxlength="48" autocomplete="off" placeholder="Captain / next-worker">
+          <input id="m-name" required maxlength="48" autocomplete="off">
         </div>
         <div class="field">
           <label for="m-product">产品 <span class="req">*</span></label>
@@ -582,7 +659,10 @@
       <p id="member-form-error" class="field-error" role="alert"></p>
 
       <div class="dialog-footer">
-        <button id="delete-member-btn" type="button" class="btn-danger-ghost btn-sm" hidden>移出</button>
+        <div class="btn-group">
+          <button id="delete-member-btn" type="button" class="btn-danger-ghost btn-sm" hidden>移出</button>
+          <button id="unbind-member-btn" type="button" class="btn-ghost btn-sm" hidden>解绑会话</button>
+        </div>
         <div class="dialog-actions">
           <button type="button" class="btn-ghost btn-sm" data-close-dialog="member-dialog">取消</button>
           <button id="save-member-btn" type="submit" class="btn-primary btn-sm">保存</button>
@@ -689,6 +769,62 @@
         <button id="rev-rollback-confirm" type="button" class="btn-primary btn-sm">回档此版本</button>
       </div>
     </div>
+  </dialog>
+
+  <!-- Create / Edit Cross-Team Discussion Group Dialog -->
+  <dialog id="create-group-dialog" aria-labelledby="create-group-title">
+    <div class="dialog-head">
+      <h2 id="create-group-title">新建跨队讨论组</h2>
+      <button type="button" class="btn-icon" data-close-dialog="create-group-dialog" aria-label="关闭">&times;</button>
+    </div>
+    <form id="create-group-form" class="stack">
+      <div class="field">
+        <label for="group-name-input">讨论组名称 <span class="req">*</span></label>
+        <input id="group-name-input" required maxlength="60" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="group-note-input">议题说明（可选）</label>
+        <input id="group-note-input" maxlength="200" autocomplete="off" placeholder="简述各团队本次需要对齐的目标或接口">
+      </div>
+      <p id="create-group-error" class="field-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn-ghost btn-sm" data-close-dialog="create-group-dialog">取消</button>
+        <button id="save-group-btn" type="submit" class="btn-primary btn-sm">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Add Solo Member Dialog -->
+  <dialog id="solo-member-dialog" aria-labelledby="solo-member-title">
+    <div class="dialog-head">
+      <h2 id="solo-member-title">添加独立单成员</h2>
+      <button type="button" class="btn-icon" data-close-dialog="solo-member-dialog" aria-label="关闭">&times;</button>
+    </div>
+    <form id="solo-member-form" class="stack">
+      <p class="muted-label">该成员会在当前跨队讨论组中以“只有一个人的团队”展示，不挤占主 Team 列表，创建后立即复用现有快速绑定流程接入原会话。</p>
+      <div class="two-col">
+        <div class="field">
+          <label for="solo-name">成员名 <span class="req">*</span></label>
+          <input id="solo-name" required maxlength="48" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="solo-product">客户端类型 <span class="req">*</span></label>
+          <select id="solo-product" required>
+            <option value="">请选择</option>
+            <option value="antigravity">Antigravity</option>
+            <option value="claude">Claude Code</option>
+            <option value="codex">Codex</option>
+            <option value="agy_acp">AGY ACP</option>
+            <option value="agy_cli">AGY CLI</option>
+          </select>
+        </div>
+      </div>
+      <p id="solo-member-error" class="field-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn-ghost btn-sm" data-close-dialog="solo-member-dialog">取消</button>
+        <button type="submit" class="btn-primary btn-sm">创建并绑定</button>
+      </div>
+    </form>
   </dialog>
 
   <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>

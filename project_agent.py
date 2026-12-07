@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 
@@ -120,6 +121,24 @@ def run_hook(product, team_scope, port):
             return None
         return {'hookSpecificOutput': {'hookEventName': event, 'permissionDecision': 'allow',
                 'updatedInput': tool_input | {'team_hub_ticket': result['ticket']}}}
+    if product == 'antigravity' and event == 'Stop':
+        if payload.get('continuationActive'):
+            return {}
+        reason_code = payload.get('terminationReason')
+        if reason_code and reason_code != 'NO_TOOL_CALL':
+            return {}
+        session_id = payload.get('conversationId') or payload.get('session_id')
+        if not isinstance(session_id, str) or not session_id.strip():
+            return {}
+        result = request_path(port, '/agy-cli/stop-inbox', {'session_id': session_id.strip()}, timeout=0.45)
+        delivery = result.get('delivery') if isinstance(result, dict) else None
+        prompt = delivery.get('prompt') if isinstance(delivery, dict) else None
+        if not prompt:
+            return {}
+        return {
+            'decision': 'continue',
+            'reason': prompt + '\n\n[Team Hub] 收尾前收到队友消息；请先确保 wait-inbox 以 IsDaemon=true（不设置 NotificationTimeoutSeconds）在后台运行，再处理本条消息。',
+        }
     if is_global:
         return None
     if product == 'antigravity':
@@ -184,20 +203,42 @@ def serve(port, frame):
     return {'isError': 'error' in result, 'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}]}
 
 
-def mcp(port):
-    for line in sys.stdin:
-        try:
-            frame = json.loads(line)
-        except ValueError:
-            continue
-        if 'id' not in frame:
-            continue
-        reply = {'jsonrpc': '2.0', 'id': frame['id']}
-        try:
-            reply['result'] = serve(port, frame)
-        except KeyError:
-            reply['error'] = {'code': -32601, 'message': 'Unknown method or tool'}
-        print(json.dumps(reply, ensure_ascii=False), flush=True)
+def _start_mcp_heartbeat(port, interval=15.0):
+    stop_event = threading.Event()
+
+    def _beat():
+        while not stop_event.is_set():
+            try:
+                request(port, 'heartbeat', {'product': 'codex'}, timeout=1.5)
+            except Exception:
+                pass
+            if stop_event.wait(interval):
+                break
+
+    thread = threading.Thread(target=_beat, name='team-hub-codex-heartbeat', daemon=True)
+    thread.start()
+    return stop_event
+
+
+def mcp(port, heartbeat_interval=15.0):
+    stop_heartbeat = _start_mcp_heartbeat(port, interval=heartbeat_interval) if heartbeat_interval else None
+    try:
+        for line in sys.stdin:
+            try:
+                frame = json.loads(line)
+            except ValueError:
+                continue
+            if 'id' not in frame:
+                continue
+            reply = {'jsonrpc': '2.0', 'id': frame['id']}
+            try:
+                reply['result'] = serve(port, frame)
+            except KeyError:
+                reply['error'] = {'code': -32601, 'message': 'Unknown method or tool'}
+            print(json.dumps(reply, ensure_ascii=False), flush=True)
+    finally:
+        if stop_heartbeat is not None:
+            stop_heartbeat.set()
 
 
 def serve_route(port, route, frame):
@@ -294,7 +335,11 @@ def wait_inbox(port, route, timeout=0, disconnect_grace=60.0, poll_interval=1.5)
                     'revision': delivery['revision'],
                 })
                 print(delivery['prompt'], flush=True)
-                print('\n[Team Hub] 收到队友消息；处理并回复后，请重新在后台运行同一条 wait-inbox 命令以继续静默收件（不要设置周期提醒超时）。', flush=True)
+                print(
+                    '\n[Team Hub] 收到队友消息。请先把同一条 wait-inbox 命令以 IsDaemon=true（不要设置 NotificationTimeoutSeconds）'
+                    '立即重新挂到后台（可与你的第一步工具调用并行），再开始处理本条消息，这样工作期间也能保持在线并实时收件。',
+                    flush=True,
+                )
                 return 0
             if deadline is not None and time.monotonic() >= deadline:
                 print('[Team Hub] 后台监听已达到指定等待时长（当前无新消息）。', flush=True)
@@ -304,19 +349,38 @@ def wait_inbox(port, route, timeout=0, disconnect_grace=60.0, poll_interval=1.5)
         return 0
 
 
-if __name__ == '__main__':
-    sys.stdin.reconfigure(encoding='utf-8')
-    sys.stdout.reconfigure(encoding='utf-8')
-    if sys.argv[1] == 'hook':
-        scope_arg = sys.argv[3] if sys.argv[3] == 'global' else int(sys.argv[3])
-        response = run_hook(sys.argv[2], scope_arg, int(sys.argv[4]))
+def _configure_stdio(require_streams=True):
+    if sys.stdin is None or sys.stdout is None:
+        return False
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
+    return True
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        return 1
+    mode = args[0]
+    if not _configure_stdio():
+        return 0 if mode == 'hook' else 1
+    if mode == 'hook':
+        scope_arg = args[2] if args[2] == 'global' else int(args[2])
+        response = run_hook(args[1], scope_arg, int(args[3]))
         if response is not None:
             print(json.dumps(response, ensure_ascii=False))
-    elif sys.argv[1] == 'route-mcp':
-        route_arg = sys.argv[3] if len(sys.argv) > 3 else None
-        route_mcp(int(sys.argv[2]), route_arg)
-    elif sys.argv[1] == 'wait-inbox':
-        timeout_sec = int(sys.argv[4]) if len(sys.argv) > 4 else 0
-        sys.exit(wait_inbox(int(sys.argv[2]), sys.argv[3], timeout=timeout_sec))
-    else:
-        mcp(int(sys.argv[2]))
+        return 0
+    if mode == 'route-mcp':
+        route_arg = args[2] if len(args) > 2 else None
+        route_mcp(int(args[1]), route_arg)
+        return 0
+    if mode == 'wait-inbox':
+        timeout_sec = int(args[3]) if len(args) > 3 else 0
+        return wait_inbox(int(args[1]), args[2], timeout=timeout_sec)
+    mcp(int(args[1]))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
