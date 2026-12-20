@@ -450,5 +450,420 @@ class DocsAndWorktreesTest(HubTestCase):
                 urlopen(req, timeout=4)
             self.assertEqual(ctx.exception.code, 401, api_path)
 
+    def test_root_shared_participation_and_batch_insert_positions(self):
+        repo = self.root / 'root-shared-repo'
+        repo.mkdir()
+        git = lambda *args, cwd=repo: subprocess.run(
+            ['git', '-C', str(cwd), *args], capture_output=True, text=True, check=True)
+        git('init', '-b', 'main')
+        git('config', 'user.name', 'Test User')
+        git('config', 'user.email', 'test@example.com')
+
+        root_orig = (
+            '# Container Root\n\n'
+            '## 简介\n\n顶层说明。\n\n'
+            '## 目录路由\n\n- feat: 功能分支。\n'
+        )
+        (repo / 'AGENTS.md').write_text(root_orig, encoding='utf-8')
+        git('add', 'AGENTS.md')
+        git('commit', '-m', 'init root agents')
+
+        wt_feat = repo / 'feat'
+        wt_blank = repo / 'blank'
+        wt_extra = repo / 'extra'
+        git('worktree', 'add', '-b', 'feat', str(wt_feat))
+        git('worktree', 'add', '-b', 'blank', str(wt_blank))
+        git('worktree', 'add', '-b', 'extra', str(wt_extra))
+
+        feat_orig = (
+            '# Feat\n\n'
+            '## 本地开发\n\n- 仅限本地调试。\n\n'
+            '## 尾注\n\n保留尾注。\n'
+        )
+        (wt_feat / 'AGENTS.md').write_text(feat_orig, encoding='utf-8')
+        git('add', 'AGENTS.md', cwd=wt_feat)
+        git('commit', '-m', 'init feat agents', cwd=wt_feat)
+
+        # blank has no AGENTS.md initially; remove inherited tracked file from worktree working copy.
+        (wt_blank / 'AGENTS.md').unlink()
+        git('rm', 'AGENTS.md', cwd=wt_blank)
+        git('commit', '-m', 'remove blank agents', cwd=wt_blank)
+
+        extra_orig = '# Extra\n\n独立工作树说明。\n'
+        (wt_extra / 'AGENTS.md').write_text(extra_orig, encoding='utf-8')
+        git('add', 'AGENTS.md', cwd=wt_extra)
+        git('commit', '-m', 'init extra agents', cwd=wt_extra)
+
+        team = self.api('/control/team', {'action': 'create', 'name': 'RootSharedTeam', 'workspace': str(repo)})['team_id']
+
+        # 1. Initially zero shared worktrees; root is 'root', others are 'standalone'.
+        ov0 = self.api('/control/doc', {'team_id': team, 'action': 'agents_overview'})
+        self.assertEqual(ov0['shared_group']['count'], 0)
+        by_rel0 = {w['relative']: w for w in ov0['worktrees']}
+        self.assertEqual(by_rel0['']['group'], 'root')
+        self.assertEqual(by_rel0['feat']['group'], 'standalone')
+        self.assertFalse(by_rel0['blank']['exists'])
+
+        # 2. Pre-validation guards: no accidental overwrite, no nested markers, atomic batch check, git identity check.
+        self.api('/control/doc', {
+            'team_id': team, 'action': 'save_shared',
+            'content': '## 共享规则\n\n- v1', 'target_worktrees': [''],
+        }, 409)
+        self.api('/control/doc', {
+            'team_id': team, 'action': 'save_shared',
+            'content': '<!-- SHARED-START -->\n- bad\n<!-- SHARED-END -->',
+            'insert_targets': [{'worktree': '', 'position': 'end'}],
+        }, 400)
+        self.api('/control/doc', {
+            'team_id': team, 'action': 'save_shared',
+            'content': '## 共享规则\n\n- v1',
+            'insert_targets': [
+                {'worktree': '', 'position': 'end'},
+                {'worktree': 'feat', 'position': 'before_section', 'section_heading': '不存在的小节'},
+            ],
+        }, 409)
+        self.assertEqual((repo / 'AGENTS.md').read_text(encoding='utf-8'), root_orig)
+        self.assertEqual((wt_feat / 'AGENTS.md').read_text(encoding='utf-8'), feat_orig)
+
+        # Missing git identity blocks commit-enabled insert before touching disk.
+        self.api('/control/doc', {
+            'team_id': team, 'action': 'save_shared',
+            'content': '## 共享规则\n\n- v1',
+            'insert_targets': [{'worktree': '', 'position': 'end'}],
+            'commit_worktrees': [''],
+        }, 409)
+        self.assertEqual((repo / 'AGENTS.md').read_text(encoding='utf-8'), root_orig)
+
+        # Configure Team git identity, then create shared block across root + feat + blank with per-worktree positions.
+        self.api('/control/team', {
+            'action': 'git_identity', 'team_id': team,
+            'git_author_name': 'Test Author', 'git_author_email': 'author@example.com',
+        })
+        created = self.api('/control/doc', {
+            'team_id': team, 'action': 'save_shared',
+            'content': '## 共享规则\n\n- 统一约束 v1。',
+            'target_worktrees': [],
+            'insert_targets': [
+                {'worktree': '', 'position': 'before_section', 'section_heading': '目录路由'},
+                {'worktree': 'feat', 'position': 'after_section', 'section_heading': '本地开发'},
+                {'worktree': 'blank', 'position': 'end'},
+            ],
+            'commit_worktrees': [''],
+        })
+        self.assertEqual(created['inserted'], ['', 'feat', 'blank'])
+        self.assertEqual(created['commits']['.']['status'], 'committed')
+
+        root_after = (repo / 'AGENTS.md').read_text(encoding='utf-8')
+        self.assertLess(root_after.index('<!-- SHARED-START -->'), root_after.index('## 目录路由'))
+        self.assertLess(root_after.index('顶层说明。'), root_after.index('<!-- SHARED-START -->'))
+        self.assertIn('- 统一约束 v1。', root_after)
+
+        feat_after = (wt_feat / 'AGENTS.md').read_text(encoding='utf-8')
+        self.assertLess(feat_after.index('仅限本地调试。'), feat_after.index('<!-- SHARED-START -->'))
+        self.assertLess(feat_after.index('<!-- SHARED-END -->'), feat_after.index('## 尾注'))
+
+        blank_after = (wt_blank / 'AGENTS.md').read_text(encoding='utf-8')
+        self.assertEqual(blank_after, '<!-- SHARED-START -->\n## 共享规则\n\n- 统一约束 v1。\n<!-- SHARED-END -->\n')
+
+        # 3. Root now participates in shared group with canonical_label='总工作区'; extra remains standalone.
+        ov1 = self.api('/control/doc', {'team_id': team, 'action': 'agents_overview'})
+        by_rel1 = {w['relative']: w for w in ov1['worktrees']}
+        self.assertEqual(by_rel1['']['group'], 'shared')
+        self.assertEqual(by_rel1['feat']['group'], 'shared')
+        self.assertEqual(by_rel1['blank']['group'], 'shared')
+        self.assertEqual(by_rel1['extra']['group'], 'standalone')
+        self.assertEqual(ov1['shared_group']['count'], 3)
+        self.assertEqual(ov1['shared_group']['drifted_count'], 0)
+        self.assertEqual(ov1['shared_group']['canonical_worktree'], '')
+        self.assertEqual(ov1['shared_group']['canonical_label'], '总工作区')
+
+        # 4. Mixed update: replace root+feat while inserting at 'start' of extra; reject duplicate insert on extra.
+        mixed = self.api('/control/doc', {
+            'team_id': team, 'action': 'save_shared',
+            'content': '## 共享规则\n\n- 统一约束 v2。',
+            'target_worktrees': ['', 'feat'],
+            'insert_targets': [{'worktree': 'extra', 'position': 'start'}],
+        })
+        self.assertEqual(mixed['inserted'], ['extra'])
+        extra_after = (wt_extra / 'AGENTS.md').read_text(encoding='utf-8')
+        self.assertTrue(extra_after.startswith('<!-- SHARED-START -->\n## 共享规则\n\n- 统一约束 v2。\n<!-- SHARED-END -->\n\n# Extra'))
+        self.assertIn('- 统一约束 v2。', (repo / 'AGENTS.md').read_text(encoding='utf-8'))
+
+        # Duplicate insert on already-marked worktree is rejected with 409.
+        self.api('/control/doc', {
+            'team_id': team, 'action': 'save_shared',
+            'content': '## 共享规则\n\n- v3',
+            'insert_targets': [{'worktree': 'extra', 'position': 'end'}],
+        }, 409)
+
+        # 5. Drift detection still works cleanly when root is canonical (blank remained at v1 -> drifted).
+        ov2 = self.api('/control/doc', {'team_id': team, 'action': 'agents_overview'})
+        by_rel2 = {w['relative']: w for w in ov2['worktrees']}
+        self.assertEqual(by_rel2['blank']['shared_status'], 'drifted')
+        self.assertIn('总工作区 (基准共享块)', by_rel2['blank']['drift_diff'])
+
+        # 6. Independent edit on root preserves its shared block; rollback restores pre-shared root and returns to 'root'.
+        root_doc = self.api('/control/doc', {'team_id': team, 'action': 'get', 'doc_key': 'agents', 'worktree': ''})
+        self.assertTrue(root_doc['has_shared_markers'])
+        self.api('/control/doc', {
+            'team_id': team, 'action': 'save', 'doc_key': 'agents', 'worktree': '',
+            'content': '# Container Root Updated\n\n独立改动。\n', 'content_scope': 'independent',
+        })
+        root_ind = (repo / 'AGENTS.md').read_text(encoding='utf-8')
+        self.assertIn('# Container Root Updated', root_ind)
+        self.assertIn('- 统一约束 v2。', root_ind)
+
+        # Rollback root to the very first baseline revision (before shared block existed).
+        root_revs = self.api('/control/doc', {'team_id': team, 'action': 'get', 'doc_key': 'agents', 'worktree': ''})['revisions']
+        initial_rev = root_revs[-1]['id']
+        self.api('/control/doc', {'team_id': team, 'action': 'rollback', 'revision_id': initial_rev})
+        self.assertEqual((repo / 'AGENTS.md').read_text(encoding='utf-8'), root_orig)
+        ov3 = self.api('/control/doc', {'team_id': team, 'action': 'agents_overview'})
+        self.assertEqual({w['relative']: w for w in ov3['worktrees']}['']['group'], 'root')
+
+    def test_shared_marker_validation_and_batch_write_race_and_rollback(self):
+        from unittest.mock import patch
+        import docs_store as ds_mod
+
+        repo = self.root / 'shared-guards-repo'
+        repo.mkdir()
+        git = lambda cwd, *args: subprocess.run(
+            ['git', *args], cwd=cwd, check=True, capture_output=True, text=True, encoding='utf-8',
+        )
+        git(repo, 'init')
+        git(repo, 'config', 'user.name', 'Test User')
+        git(repo, 'config', 'user.email', 'test@example.com')
+
+        root_valid = '# Root\n\n<!-- SHARED-START -->\n- 原始共享。\n<!-- SHARED-END -->\n'
+        (repo / 'AGENTS.md').write_text(root_valid, encoding='utf-8')
+        git(repo, 'add', 'AGENTS.md')
+        git(repo, 'commit', '-m', 'init')
+
+        wt_clean = repo / 'wt-clean'
+        wt_bad = repo / 'wt-bad'
+        git(repo, 'worktree', 'add', '-b', 'clean', str(wt_clean))
+        git(repo, 'worktree', 'add', '-b', 'bad', str(wt_bad))
+
+        clean_orig = '# Clean\n\n独立正文。\n'
+        (wt_clean / 'AGENTS.md').write_text(clean_orig, encoding='utf-8')
+
+        team = self.api('/control/team', {'action': 'create', 'name': 'Guard-Team', 'workspace': str(repo)})['team_id']
+
+        # 1. Malformed markers (single START, orphan END, reversed, duplicate, nested, inline)
+        #    must all report shared_marker_state='invalid' and fail with 409 leaving the entire batch untouched.
+        malformed_cases = [
+            ('single_start', '# Bad\n<!-- SHARED-START -->\n重要独立正文不能被吃掉。\n'),
+            ('orphan_end', '# Bad\n<!-- SHARED-END -->\n重要独立正文。\n'),
+            ('reversed', '# Bad\n<!-- SHARED-END -->\n正文。\n<!-- SHARED-START -->\n'),
+            ('duplicate', '# Bad\n<!-- SHARED-START -->\na\n<!-- SHARED-END -->\n中段。\n<!-- SHARED-START -->\nb\n<!-- SHARED-END -->\n'),
+            ('nested', '# Bad\n<!-- SHARED-START -->\n<!-- SHARED-START -->\na\n<!-- SHARED-END -->\n<!-- SHARED-END -->\n'),
+            ('inline', '# Bad\n前缀 <!-- SHARED-START -->\na\n<!-- SHARED-END -->\n'),
+        ]
+        for case_name, bad_content in malformed_cases:
+            (wt_bad / 'AGENTS.md').write_text(bad_content, encoding='utf-8')
+            ov = self.api('/control/doc', {'team_id': team, 'action': 'agents_overview'})
+            by_rel = {w['relative']: w for w in ov['worktrees']}
+            self.assertEqual(by_rel['wt-bad']['shared_marker_state'], 'invalid', case_name)
+            self.assertFalse(by_rel['wt-bad']['has_shared'], case_name)
+
+            # Insert batch containing one valid target + one invalid target must 409 and touch NEITHER file.
+            self.api('/control/doc', {
+                'team_id': team,
+                'action': 'save_shared',
+                'content': '- 新共享规则。',
+                'target_worktrees': [''],
+                'insert_targets': [
+                    {'worktree': 'wt-clean', 'position': 'end'},
+                    {'worktree': 'wt-bad', 'position': 'end'},
+                ],
+            }, 409)
+            self.assertEqual((repo / 'AGENTS.md').read_text(encoding='utf-8'), root_valid, case_name)
+            self.assertEqual((wt_clean / 'AGENTS.md').read_text(encoding='utf-8'), clean_orig, case_name)
+            self.assertEqual((wt_bad / 'AGENTS.md').read_text(encoding='utf-8'), bad_content, case_name)
+
+            # Replace targeting malformed file must also 409 and leave files untouched.
+            self.api('/control/doc', {
+                'team_id': team,
+                'action': 'save_shared',
+                'content': '- 新共享规则。',
+                'target_worktrees': ['', 'wt-bad'],
+            }, 409)
+            self.assertEqual((wt_bad / 'AGENTS.md').read_text(encoding='utf-8'), bad_content, case_name)
+
+        # 2. Normalized path deduplication: '.' and '' refer to the same root target -> overlap rejected (400).
+        self.api('/control/doc', {
+            'team_id': team,
+            'action': 'save_shared',
+            'content': '- 规则。',
+            'target_worktrees': ['.'],
+            'insert_targets': [{'worktree': '', 'position': 'end'}],
+        }, 400)
+
+        # 3. Controlled mid-batch external edit on file #2 right as file #1 is written ->
+        #    409 Conflict, file #1 rolled back to exact original bytes, file #2's external edit preserved, zero stray revisions!
+        bad_clean_orig = '# Second\n\n第二树原始正文。\n'
+        (wt_bad / 'AGENTS.md').write_text(bad_clean_orig, encoding='utf-8')
+        ext_edit_text = '# Second\n\n外部刚刚手工编辑的独立约束！\n'
+        real_write_file = ds_mod.write_file
+
+        def inject_external_edit_on_first(path, data):
+            real_write_file(path, data)
+            if Path(path).resolve() == (wt_clean / 'AGENTS.md').resolve() and data != clean_orig.encode('utf-8'):
+                (wt_bad / 'AGENTS.md').write_text(ext_edit_text, encoding='utf-8')
+
+        with patch.object(ds_mod, 'write_file', side_effect=inject_external_edit_on_first):
+            self.api('/control/doc', {
+                'team_id': team,
+                'action': 'save_shared',
+                'content': '- 竞态测试规则。',
+                'insert_targets': [
+                    {'worktree': 'wt-clean', 'position': 'end'},
+                    {'worktree': 'wt-bad', 'position': 'end'},
+                ],
+            }, 409)
+        self.assertEqual((wt_clean / 'AGENTS.md').read_text(encoding='utf-8'), clean_orig)
+        self.assertEqual((wt_bad / 'AGENTS.md').read_text(encoding='utf-8'), ext_edit_text)
+        with self.store.connect() as db:
+            revs = db.execute("SELECT target FROM doc_revisions WHERE team_id=? AND doc_key='agents'", (team,)).fetchall()
+            self.assertEqual(revs, [])
+
+        # 4. Controlled OSError on second file write -> rolls back first file cleanly (even when first was newly created).
+        (wt_clean / 'AGENTS.md').unlink()
+        (wt_bad / 'AGENTS.md').write_text(bad_clean_orig, encoding='utf-8')
+
+        def fail_second_write(path, data):
+            if Path(path).resolve() == (wt_bad / 'AGENTS.md').resolve():
+                raise OSError('simulated disk full on second file')
+            real_write_file(path, data)
+
+        with patch.object(ds_mod, 'write_file', side_effect=fail_second_write):
+            with self.assertRaises(OSError):
+                self.store.docs.save_shared_block(
+                    team, '- 失败回滚规则。', [],
+                    insert_targets=[
+                        {'worktree': 'wt-clean', 'position': 'end'},
+                        {'worktree': 'wt-bad', 'position': 'end'},
+                    ],
+                )
+        self.assertFalse((wt_clean / 'AGENTS.md').exists())
+        self.assertEqual((wt_bad / 'AGENTS.md').read_text(encoding='utf-8'), bad_clean_orig)
+        with self.store.connect() as db:
+            revs = db.execute("SELECT target FROM doc_revisions WHERE team_id=? AND doc_key='agents'", (team,)).fetchall()
+            self.assertEqual(revs, [])
+
+        # 5. If rollback of file #1 ALSO fails with OSError, DB persists file #1's revision so disk & history never diverge.
+        (wt_clean / 'AGENTS.md').write_text(clean_orig, encoding='utf-8')
+        write_calls = {'clean': 0}
+
+        def fail_second_and_rollback(path, data):
+            if Path(path).resolve() == (wt_bad / 'AGENTS.md').resolve():
+                raise OSError('disk error on second file')
+            if Path(path).resolve() == (wt_clean / 'AGENTS.md').resolve():
+                write_calls['clean'] += 1
+                if write_calls['clean'] == 2:
+                    raise OSError('rollback also failed')
+            real_write_file(path, data)
+
+        with patch.object(ds_mod, 'write_file', side_effect=fail_second_and_rollback):
+            with self.assertRaises(OSError):
+                self.store.docs.save_shared_block(
+                    team, '- 部分保留规则。', [],
+                    insert_targets=[
+                        {'worktree': 'wt-clean', 'position': 'end'},
+                        {'worktree': 'wt-bad', 'position': 'end'},
+                    ],
+                )
+        # File #1 stayed updated on disk -> DB must have both its pre-overwrite original and the persisted hub revision!
+        self.assertIn('- 部分保留规则。', (wt_clean / 'AGENTS.md').read_text(encoding='utf-8'))
+        with self.store.connect() as db:
+            clean_revs = db.execute(
+                "SELECT source, content FROM doc_revisions WHERE team_id=? AND doc_key='agents' AND target='wt-clean' ORDER BY id ASC",
+                (team,),
+            ).fetchall()
+            self.assertEqual(len(clean_revs), 2)
+            self.assertEqual(clean_revs[0]['source'], 'initial')
+            self.assertEqual(clean_revs[0]['content'], clean_orig)
+            self.assertEqual(clean_revs[1]['source'], 'hub')
+            self.assertIn('- 部分保留规则。', clean_revs[1]['content'])
+
+        # 6. DB-phase failure during _record_revision -> rolls back disk files to before_bytes with 0 stray revisions.
+        with self.store.connect() as db:
+            db.execute("DELETE FROM doc_revisions WHERE team_id=?", (team,))
+            db.execute("DELETE FROM doc_baselines WHERE team_id=?", (team,))
+            db.commit()
+        (wt_clean / 'AGENTS.md').unlink()
+        (wt_bad / 'AGENTS.md').write_text(bad_clean_orig, encoding='utf-8')
+        with patch.object(self.store.docs, '_record_revision', side_effect=sqlite3.OperationalError('db locked on revision')):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.store.docs.save_shared_block(
+                    team, '- 修订失败回滚规则。', [],
+                    insert_targets=[
+                        {'worktree': 'wt-clean', 'position': 'end'},
+                        {'worktree': 'wt-bad', 'position': 'end'},
+                    ],
+                )
+        self.assertFalse((wt_clean / 'AGENTS.md').exists())
+        self.assertEqual((wt_bad / 'AGENTS.md').read_text(encoding='utf-8'), bad_clean_orig)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM doc_revisions WHERE team_id=?", (team,)).fetchone()[0], 0)
+
+        # 7. DB-phase failure during db.commit() -> rolls back files still matching after_bytes,
+        #    and does NOT overwrite a file modified externally after our write (reporting Conflict).
+        (wt_clean / 'AGENTS.md').write_text(clean_orig, encoding='utf-8')
+        (wt_bad / 'AGENTS.md').write_text(bad_clean_orig, encoding='utf-8')
+        external_after_write = '# Bad External After Write\n\n不能被回滚覆盖！\n'
+        orig_connect = self.store.connect
+
+        from contextlib import contextmanager
+
+        class _FailCommitConn:
+            def __init__(self, inner, inject_ext=False):
+                self._inner = inner
+                self._inject_ext = inject_ext
+
+            def commit(self):
+                if self._inject_ext:
+                    (wt_bad / 'AGENTS.md').write_text(external_after_write, encoding='utf-8')
+                raise sqlite3.OperationalError('simulated commit failure')
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        @contextmanager
+        def fail_commit_connect(inject_ext=False):
+            with orig_connect() as raw_db:
+                yield _FailCommitConn(raw_db, inject_ext=inject_ext)
+
+        # 7a. Plain commit failure rolls back BOTH files cleanly and leaves 0 revisions.
+        with patch.object(self.store, 'connect', side_effect=lambda: fail_commit_connect(False)):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.store.docs.save_shared_block(
+                    team, '- 提交失败回滚规则。', [],
+                    insert_targets=[
+                        {'worktree': 'wt-clean', 'position': 'end'},
+                        {'worktree': 'wt-bad', 'position': 'end'},
+                    ],
+                )
+        self.assertEqual((wt_clean / 'AGENTS.md').read_text(encoding='utf-8'), clean_orig)
+        self.assertEqual((wt_bad / 'AGENTS.md').read_text(encoding='utf-8'), bad_clean_orig)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM doc_revisions WHERE team_id=?", (team,)).fetchone()[0], 0)
+
+        # 7b. Commit failure when wt-bad was externally edited after write -> wt-clean rolls back, wt-bad preserved, raises Conflict.
+        from teams import Conflict as TeamConflict
+        with patch.object(self.store, 'connect', side_effect=lambda: fail_commit_connect(True)):
+            with self.assertRaises(TeamConflict) as ctx:
+                self.store.docs.save_shared_block(
+                    team, '- 提交失败外改保留。', [],
+                    insert_targets=[
+                        {'worktree': 'wt-clean', 'position': 'end'},
+                        {'worktree': 'wt-bad', 'position': 'end'},
+                    ],
+                )
+        self.assertIn('wt-bad', str(ctx.exception))
+        self.assertEqual((wt_clean / 'AGENTS.md').read_text(encoding='utf-8'), clean_orig)
+        self.assertEqual((wt_bad / 'AGENTS.md').read_text(encoding='utf-8'), external_after_write)
+
+
 if __name__ == '__main__':
     unittest.main()

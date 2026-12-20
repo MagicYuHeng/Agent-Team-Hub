@@ -516,6 +516,154 @@ def register_hooks(
         settings.pop('hooks', None)
 
 
+CLAUDE_HTTP_HOOK_EVENTS = {
+    'PostToolUse': '.*',
+    'Stop': None,
+}
+
+
+def claude_http_hook_url(port, scope='global'):
+    return f'http://127.0.0.1:{port}/hook/claude/{scope}'
+
+
+def claude_http_hook_handler(port, scope='global'):
+    return {
+        'type': 'http',
+        'url': claude_http_hook_url(port, scope),
+        'timeout': 2,
+        'headers': {'Authorization': 'Bearer $TEAM_HUB_TOKEN'},
+        'allowedEnvVars': ['TEAM_HUB_TOKEN'],
+    }
+
+
+def is_exact_hub_http_hook(entry, expected_url, *, require_auth=False):
+    if not isinstance(entry, dict):
+        return False
+    if entry.get('type') != 'http' or entry.get('url') != expected_url:
+        return False
+    allowed_keys = {'type', 'url', 'timeout', 'headers', 'allowedEnvVars'}
+    if any(k not in allowed_keys for k in entry):
+        return False
+    if 'timeout' in entry:
+        timeout = entry.get('timeout')
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            return False
+    headers = entry.get('headers')
+    if require_auth:
+        if not isinstance(headers, dict) or headers != {'Authorization': 'Bearer $TEAM_HUB_TOKEN'}:
+            return False
+    elif 'headers' in entry and headers is not None:
+        if not isinstance(headers, dict) or headers != {'Authorization': 'Bearer $TEAM_HUB_TOKEN'}:
+            return False
+    allowed_env = entry.get('allowedEnvVars')
+    if require_auth:
+        if not isinstance(allowed_env, list) or allowed_env != ['TEAM_HUB_TOKEN']:
+            return False
+    elif 'allowedEnvVars' in entry and allowed_env is not None:
+        if not isinstance(allowed_env, list) or allowed_env != ['TEAM_HUB_TOKEN']:
+            return False
+    return True
+
+
+def is_exact_hub_http_hook_group(group, expected_url, expected_matcher=None, *, require_auth=False):
+    if not isinstance(group, dict):
+        return False
+    hooks_list = group.get('hooks')
+    if not isinstance(hooks_list, list) or len(hooks_list) != 1:
+        return False
+    if not is_exact_hub_http_hook(hooks_list[0], expected_url, require_auth=require_auth):
+        return False
+    matcher = group.get('matcher')
+    if expected_matcher is None:
+        if require_auth:
+            if 'matcher' in group and matcher not in (None, ''):
+                return False
+        elif matcher is not None and not isinstance(matcher, str):
+            return False
+        return True
+    return isinstance(matcher, str) and matcher == expected_matcher
+
+
+def http_hooks_file_semantically_matches(raw_bytes, events, port, scope, forbidden_events=None):
+    """Return True when raw_bytes already contains exact managed Claude HTTP hook groups with no stale entries."""
+    if not raw_bytes:
+        return False
+    try:
+        settings = read_json(raw_bytes)
+    except ValueError:
+        return False
+    hooks = settings.get('hooks')
+    if not isinstance(hooks, dict):
+        return False
+    expected_url = claude_http_hook_url(port, scope)
+    expected_handler = claude_http_hook_handler(port, scope)
+    for event, match in events.items():
+        groups = hooks.get(event)
+        if not isinstance(groups, list):
+            return False
+        expected_group = {'hooks': [expected_handler]} | ({'matcher': match} if match else {})
+        hub_groups = [
+            g for g in groups
+            if isinstance(g, dict)
+            and isinstance(g.get('hooks'), list)
+            and len(g['hooks']) == 1
+            and is_exact_hub_http_hook(g['hooks'][0], expected_url, require_auth=False)
+        ]
+        if len(hub_groups) != 1 or hub_groups[0] != expected_group:
+            return False
+    for event in (forbidden_events or ()):
+        groups = hooks.get(event)
+        if not isinstance(groups, list):
+            continue
+        if any(
+            isinstance(g, dict)
+            and isinstance(g.get('hooks'), list)
+            and len(g['hooks']) == 1
+            and is_exact_hub_http_hook(g['hooks'][0], expected_url, require_auth=False)
+            for g in groups
+        ):
+            return False
+    return True
+
+
+def register_http_hooks(settings, events, port, scope, installing):
+    """Install or strictly remove only this Team Hub instance's exact Claude HTTP hook entries."""
+    expected_url = claude_http_hook_url(port, scope)
+    expected_handler = claude_http_hook_handler(port, scope)
+    hooks = settings.get('hooks')
+    if not isinstance(hooks, dict):
+        if not installing:
+            return False
+        hooks = settings.setdefault('hooks', {})
+    removed_any = False
+    for event, match in events.items():
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            if not installing:
+                continue
+            groups = []
+        kept = [
+            group for group in groups
+            if not (
+                isinstance(group, dict)
+                and isinstance(group.get('hooks'), list)
+                and len(group['hooks']) == 1
+                and is_exact_hub_http_hook(group['hooks'][0], expected_url, require_auth=False)
+            )
+        ]
+        if len(kept) != len(groups):
+            removed_any = True
+        if installing:
+            kept.append({'hooks': [dict(expected_handler)]} | ({'matcher': match} if match else {}))
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    if not hooks:
+        settings.pop('hooks', None)
+    return removed_any or installing
+
+
 def mcp_config(
     data,
     entry,

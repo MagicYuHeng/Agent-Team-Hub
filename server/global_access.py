@@ -6,18 +6,24 @@ from pathlib import Path
 
 from server.config_utils import (
     AGENT,
+    CLAUDE_HTTP_HOOK_EVENTS,
     SOURCE,
     allowed_hub_executables,
     assert_safe_hub_mcp_entry,
+    claude_http_hook_url,
     command,
     console_python_executable,
     encode_json,
     hooks_file_semantically_matches,
+    http_hooks_file_semantically_matches,
     is_exact_hub_hook_command,
+    is_exact_hub_http_hook,
+    is_exact_hub_http_hook_group,
     is_exact_hub_mcp_entry,
     mcp_config,
     read_json,
     register_hooks,
+    register_http_hooks,
     try_console_python_executable,
     try_windowless_python_executable,
     windowless_python_executable,
@@ -80,6 +86,7 @@ def global_access_status(port=58767, home_dir=None):
         return {
             'claude_mcp': False,
             'claude_mcp_preferred': False,
+            'claude_steer_hook': False,
             'codex_mcp': False,
             'codex_mcp_preferred': False,
             'codex_ticket_hook': False,
@@ -116,6 +123,43 @@ def global_access_status(port=58767, home_dir=None):
                     entry, desktop, expected_args_tail=[str(port)], expected_command=preferred_mcp_py, allow_missing=False,
                 )
             )
+        except (OSError, ValueError):
+            pass
+
+    claude_settings_path = home / '.claude' / 'settings.json'
+    claude_steer_hook = False
+    claude_steer_hook_owned = False
+    if claude_settings_path.is_file():
+        try:
+            cs_data = read_json(claude_settings_path.read_bytes())
+            cs_hooks = cs_data.get('hooks') if isinstance(cs_data.get('hooks'), dict) else {}
+            expected_claude_url = claude_http_hook_url(port, 'global')
+
+            def _has_claude_http_ready(event_name, expected_matcher):
+                groups = cs_hooks.get(event_name)
+                if not isinstance(groups, list):
+                    return False
+                return any(
+                    is_exact_hub_http_hook_group(g, expected_claude_url, expected_matcher, require_auth=True)
+                    for g in groups
+                )
+
+            def _has_claude_http_owned(event_name):
+                groups = cs_hooks.get(event_name)
+                if not isinstance(groups, list):
+                    return False
+                return any(
+                    isinstance(g, dict)
+                    and isinstance(g.get('hooks'), list)
+                    and len(g['hooks']) == 1
+                    and is_exact_hub_http_hook(g['hooks'][0], expected_claude_url, require_auth=False)
+                    for g in groups
+                )
+
+            has_post_ready = _has_claude_http_ready('PostToolUse', '.*')
+            has_stop_ready = _has_claude_http_ready('Stop', None)
+            claude_steer_hook_owned = bool(_has_claude_http_owned('PostToolUse') or _has_claude_http_owned('Stop'))
+            claude_steer_hook = bool(has_post_ready and has_stop_ready)
         except (OSError, ValueError):
             pass
 
@@ -192,7 +236,7 @@ def global_access_status(port=58767, home_dir=None):
 
     ag_plugin = home / '.gemini' / 'config' / 'plugins' / 'mcp-aux-relay-plugin' / 'plugin.json'
     any_configured = bool(
-        claude_mcp_owned or codex_mcp_owned or codex_ticket_hook_owned or codex_steer_hook_owned
+        claude_mcp_owned or claude_steer_hook_owned or codex_mcp_owned or codex_ticket_hook_owned or codex_steer_hook_owned
     )
     using_preferred_python = bool(
         claude_mcp_preferred and codex_mcp_preferred and codex_ticket_hook and codex_steer_hook
@@ -200,6 +244,7 @@ def global_access_status(port=58767, home_dir=None):
     return {
         'claude_mcp': claude_mcp,
         'claude_mcp_preferred': claude_mcp_preferred,
+        'claude_steer_hook': claude_steer_hook,
         'codex_mcp': codex_mcp,
         'codex_mcp_preferred': codex_mcp_preferred,
         'codex_ticket_hook': codex_ticket_hook,
@@ -207,7 +252,9 @@ def global_access_status(port=58767, home_dir=None):
         'antigravity_plugin': ag_plugin.is_file(),
         'any_configured': any_configured,
         'using_preferred_python': using_preferred_python,
-        'ready': bool(claude_mcp and codex_mcp and codex_ticket_hook and codex_steer_hook and using_preferred_python),
+        'ready': bool(
+            claude_mcp and claude_steer_hook and codex_mcp and codex_ticket_hook and codex_steer_hook and using_preferred_python
+        ),
     }
 
 
@@ -247,6 +294,47 @@ def configure_global_access(action, port=58767, home_dir=None):
     else:
         servers.pop('team-hub', None)
     claude_after = encode_json(claude_data) if (claude_raw is not None or installing) else None
+
+    # 1b. Claude user-level ~/.claude/settings.json (local HTTP Hooks for mid-turn steer + Stop catch-all)
+    claude_settings_path = home / '.claude' / 'settings.json'
+    claude_settings_raw = claude_settings_path.read_bytes() if claude_settings_path.is_file() else None
+    if installing and http_hooks_file_semantically_matches(
+        claude_settings_raw,
+        CLAUDE_HTTP_HOOK_EVENTS,
+        port,
+        'global',
+    ):
+        claude_settings_after = claude_settings_raw
+    else:
+        claude_settings_data = read_json(claude_settings_raw)
+        mutated = register_http_hooks(
+            claude_settings_data,
+            CLAUDE_HTTP_HOOK_EVENTS,
+            port,
+            'global',
+            installing,
+        )
+        if claude_settings_raw is None and not installing:
+            claude_settings_after = None
+        elif not installing and not mutated:
+            # Preserve unmanaged pre-existing ~/.claude/settings.json verbatim (including empty {} / {"hooks": {}}).
+            claude_settings_after = claude_settings_raw
+        elif claude_settings_raw is not None and not installing and not claude_settings_data:
+            bak_path = claude_settings_path.with_name(claude_settings_path.name + '.before-team-hub.bak')
+            if bak_path.is_file():
+                try:
+                    bak_raw = bak_path.read_bytes()
+                    bak_obj = read_json(bak_raw)
+                    bak_clean = {k: v for k, v in bak_obj.items() if not (k == 'hooks' and v == {})}
+                    claude_settings_after = bak_raw if not bak_clean else encode_json({})
+                except (OSError, ValueError):
+                    claude_settings_after = encode_json({})
+            else:
+                claude_settings_after = None
+        elif claude_settings_raw is not None and read_json(claude_settings_raw) == claude_settings_data:
+            claude_settings_after = claude_settings_raw
+        else:
+            claude_settings_after = encode_json(claude_settings_data) if claude_settings_data else None
 
     # 2. Codex user-level ~/.codex/config.toml (MCP only)
     codex_cfg_path = home / '.codex' / 'config.toml'
@@ -289,6 +377,7 @@ def configure_global_access(action, port=58767, home_dir=None):
 
     plan = [
         (claude_path, claude_raw, claude_after),
+        (claude_settings_path, claude_settings_raw, claude_settings_after),
         (codex_cfg_path, codex_cfg_raw, codex_cfg_after),
         (codex_hooks_path, codex_hooks_raw, codex_hooks_after),
     ]

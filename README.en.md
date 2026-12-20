@@ -42,9 +42,9 @@ Through a local HTTP/MCP hub and durable SQLite inbox, you can team up native se
 
 ## Key Features
 
-- **Native Session Binding & Durable Inbox**: Each member binds to a native session ID. Messages route through the local Hub and persist in SQLite so offline recipients receive them in order upon reconnecting. Codex supports `PostToolUse` / `Stop` Hook mid-turn soft steering (`0.45s` internal single-HTTP timeout, not an end-to-end SLA) with automatic fallback to `codex queue`. Because Codex currently provides no stable per-message delivery correlation ID, both Hook and `codex queue` handoffs are recorded truthfully as `accepted` without heuristic rollout text-matching.
+- **Native Session Binding & Durable Inbox**: Each member binds to a native session ID. Messages route through the local Hub and persist in SQLite so offline recipients receive them in order upon reconnecting. Codex supports `PostToolUse` / `Stop` Hook mid-turn soft steering (`0.45s` internal single-HTTP timeout, not an end-to-end SLA) with automatic fallback to `codex queue`; Claude Code Desktop supports local loopback HTTP Hooks (`PostToolUse` / `Stop`) for mid-turn delivery with atomic claim mutex against Windows named-pipe idle delivery. Because hosts do not return a stable per-message delivery correlation ID for Hook injections, Hook and `codex queue` handoffs are recorded truthfully as `accepted` without heuristic rollout text-matching.
 - **Two Team Modes**:
-  - **Structured Team (`structured`)**: Bound to a single project workspace with per-member roles (`captain` / `worker` / `reviewer` / `helper` / `reviewer+helper`), assigned worktrees, versioned incremental Hook context injection (skipped silently when unchanged to preserve prompt prefix caching), and a 3-column `AGENTS.md` & role docs studio.
+  - **Structured Team (`structured`)**: Bound to a single project workspace with per-member roles (`captain` / `worker` / `reviewer` / `helper` / `reviewer+helper`), assigned worktrees, versioned incremental Hook context injection (skipped silently when unchanged to preserve prompt prefix caching), and a 3-column `AGENTS.md` & role docs studio (marked container-root participation in the shared group, create/batch-insert shared blocks with per-worktree insertion positions, drift comparison, cross-tree similar clause replace/remove, and safe single-file commits).
   - **Peer Team (`peer`)**: Workspace-free with zero role injection—all members collaborate as peers across separate repositories with optional short notes and lightweight roster-change reminders.
 - **Zero External Backend Dependencies**: The Hub server uses only the Python 3.11+ standard library and local SQLite. The Web Console is pure static ES Modules with zero frontend build step and one-click Light / Dark theme switching.
 
@@ -127,7 +127,7 @@ Open `http://127.0.0.1:58767/manage` directly (or run the `Open-Console` helper)
 1. **Create a Team**: Choose **Structured Team** (bind a project workspace) or **Peer Team** (cross-repository flat collaboration).
 2. **Connect Clients**:
    - **Structured Team**: Open the **Workspace** tab and click **Deploy Hooks**. The Hub merges client configs across the root repo and active Git worktrees while adding untracked managed files to `.git/info/exclude`.
-   - **Peer Team**: Click **Configure Global Access** at the bottom of the **Members** tab to register user-level Claude/Codex MCP entries and Codex zero-injection verification/inbox hooks without modifying any project repository.
+   - **Peer Team**: Click **Configure Global Access** at the bottom of the **Members** tab to merge user-level Claude (`~/.claude.json` MCP + `~/.claude/settings.json` `PostToolUse`/`Stop` loopback HTTP hooks) and Codex (`~/.codex/config.toml` MCP + `~/.codex/hooks.json` verification/inbox hooks) with zero identity injection and without modifying any project repository; click **Remove Global Access** to remove managed entries while preserving unrelated settings and pre-existing empty files.
 3. **Add Members & Bind Native Sessions**: Click **Add Member**, select the client product, then click **Bind** to get the pairing code or bind snippet. Run it once in the target native chat to start exchanging messages with `team_send`, `team_members`, and `team_whoami`.
 
 > [!IMPORTANT]
@@ -142,7 +142,7 @@ Open `http://127.0.0.1:58767/manage` directly (or run the `Open-Console` helper)
 | **Antigravity App** | Windows 11 (live integration verified; exact build not recorded) | Native | Native conversation ID | Aux Relay side-pane push (keep pane open) | `.agents/hooks.json` (`PreInvocation`) |
 | **AGY CLI** | Windows 11 (live integration verified; exact build not recorded) | Native | `team_cli_restore()` | Background `wait-inbox` wakeup + Hook fallback | `.agents/hooks.json` (`PreInvocation`) |
 | **AGY ACP (Custom Host)** | Windows 11 (Custom ACP Host Protocol v1 isolated tests + integration) | Native | Persistent `session_id` + `instance` | Host batch `/acp/poll` idle injection | Incremental `/acp/context` by revision |
-| **Claude Code Desktop** | Windows 11 (live integration verified; exact build not recorded) | User-level MCP | `CLAUDE_CODE_SESSION_ID` | Windows named pipe push (experimental) | `.claude/settings.local.json` (`UserPromptSubmit`) |
+| **Claude Code Desktop** | Windows 11 (live integration verified; exact build not recorded) | User-level MCP + HTTP Hooks | `CLAUDE_CODE_SESSION_ID` | `PostToolUse` / `Stop` local HTTP Hook mid-turn delivery (requires client `TEAM_HUB_TOKEN`) + Windows named-pipe idle push (atomic mutex) | `.claude/settings.local.json` (`UserPromptSubmit` + local HTTP Hooks) |
 | **Codex Desktop** | Windows 11 · Codex Desktop `26.1120.6357.0` / `codex-cli 0.164.0` (sandbox Hook tests + isolated unit tests passed; live post-snapshot session check pending) | User-level MCP + Hooks | Persistent native thread ID | `PostToolUse` / `Stop` Hook mid-turn soft steer (primary) + `codex queue` idle fallback (requires Hook approval) | `.codex/hooks.json` (`UserPromptSubmit`, `schema v5`) |
 
 > **Why is the Antigravity plugin directory named `mcp-aux-relay-plugin`?** Antigravity App and AGY CLI share a single plugin installed at `~/.gemini/config/plugins/mcp-aux-relay-plugin`. It retains its original package/directory name to preserve seamless in-place upgrades and side-pane plugin identity for existing users.
@@ -174,17 +174,19 @@ Please install or upgrade the local Agent Team Hub plugin for Antigravity (share
 </details>
 
 <details>
-<summary><strong>2. Claude Code Desktop (Cross-project global MCP)</strong></summary>
+<summary><strong>2. Claude Code Desktop (Cross-project global MCP + mid-turn local HTTP Hooks)</strong></summary>
 
 ```text
-Please configure cross-project global MCP access for Claude Code Desktop to connect to my local Agent Team Hub (MCP tools only, no global hooks):
-1. Verify TEAM_HUB_TOKEN exists in user environment variables.
-2. Preferred method: open Team Hub Web Console on a Peer Team and click "Configure Global Access".
-   If configuring manually, back up ~/.claude.json first, then merge a "team-hub" stdio server into top-level mcpServers (preserving existing servers):
-   - type: "stdio"
-   - command: absolute path to local Python 3.11+ executable
-   - args: ["<ABS_REPO_PATH>/probes/desktop_inbox.py", "58767"]
-3. Remind me to restart Claude Code Desktop and run the bind_team_member(...) snippet from the Web Console inside my target chat.
+Please configure cross-project global access for Claude Code Desktop to connect to my local Agent Team Hub (stdio MCP + PostToolUse/Stop loopback HTTP hooks, zero SessionStart/UserPromptSubmit injection):
+1. Verify TEAM_HUB_TOKEN exists in user environment variables and is inherited by Claude Code Desktop (the HTTP hooks require allowedEnvVars: ["TEAM_HUB_TOKEN"]).
+2. Preferred method (recommended): open Team Hub Web Console on a Peer Team and click "Configure Global Access" to back up and merge ~/.claude.json and ~/.claude/settings.json (click "Remove Global Access" anytime to cleanly remove only managed entries).
+   If configuring manually, back up both ~/.claude.json and ~/.claude/settings.json first:
+   - ~/.claude.json: merge a "team-hub" stdio server into top-level mcpServers (preserving existing servers):
+     - type: "stdio"
+     - command: absolute path to local Python 3.11+ executable (sibling pythonw.exe recommended on Windows)
+     - args: ["<ABS_REPO_PATH>/probes/desktop_inbox.py", "58767"]
+   - ~/.claude/settings.json: merge loopback HTTP hooks pointing to http://127.0.0.1:58767/hook/claude/global under hooks.PostToolUse (matcher: ".*") and hooks.Stop (no matcher), with timeout: 2, headers: {"Authorization": "Bearer $TEAM_HUB_TOKEN"}, and allowedEnvVars: ["TEAM_HUB_TOKEN"]. Note that hook event payloads (including tool results up to 8 MiB) are POSTed strictly over 127.0.0.1, and unbound sessions or oversized payloads fail open with HTTP 200 {} without blocking Claude turns.
+3. Remind me to restart Claude Code Desktop and run the bind_team_member(...) snippet from the Web Console inside my target chat (when upgrading from an older Team Hub version, restart any already-running Claude Desktop MCP processes before enabling the new local HTTP hooks so the named-pipe path uses /desktop/claim atomic mutex).
 ```
 
 </details>

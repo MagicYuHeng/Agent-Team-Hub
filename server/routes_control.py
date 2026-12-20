@@ -90,6 +90,7 @@ def handle_control_doc(handler, body):
             body.get('target_worktrees') or [],
             commit_worktrees=body.get('commit_worktrees') or [],
             note=str(body.get('note', '') or '')[:120],
+            insert_targets=body.get('insert_targets') or [],
         )
     if action == 'search_similar':
         return docs.find_similar_clauses(
@@ -153,12 +154,14 @@ def handle_control_post(handler):
         if action in ('workspace', 'archive', 'archive_check'):
             with server.workspace_lock:
                 with server.members_lock:
+                    server.expire_members()
                     result = store.teams.edit(action, body)
                     detached_members = result.pop('detached_members', ()) if isinstance(result, dict) else ()
                     detached_threads = result.pop('detached_threads', ()) if isinstance(result, dict) else ()
                     server.clear_detached_sessions(detached_members, detached_threads)
         else:
             with server.members_lock:
+                server.expire_members()
                 result = store.teams.edit(action, body)
                 detached_members = result.pop('detached_members', ()) if isinstance(result, dict) else ()
                 detached_threads = result.pop('detached_threads', ()) if isinstance(result, dict) else ()
@@ -198,6 +201,7 @@ def handle_control_post(handler):
                         store.projects.change(
                             row['team_id'], 'sync', server.server_port,
                             force_project_codex_hooks=True,
+                            force_project_claude_hooks=True,
                         )
                     except (Conflict, OSError, ValueError) as exc:
                         failures.append({
@@ -208,7 +212,7 @@ def handle_control_post(handler):
                 if failures:
                     summary = '；'.join(f"{item['name']}（{item['error']}）" for item in failures)
                     handler.respond(409, {
-                        'error': '恢复项目级 Codex Hook 失败，已中止移除全局接入：' + summary,
+                        'error': '恢复项目级 Hook 失败，已中止移除全局接入：' + summary,
                         'failed_teams': failures,
                         'retryable': True,
                     })
@@ -216,7 +220,7 @@ def handle_control_post(handler):
             result = configure_global_access(action, server.server_port)
             if action == 'remove':
                 with store.connect() as db:
-                    db.execute("DELETE FROM project_hook_events WHERE team_id=0 AND product='codex_global'")
+                    db.execute("DELETE FROM project_hook_events WHERE team_id=0 AND (product='codex_global' OR product LIKE 'claude_global%')")
                     db.commit()
         store.invalidate_global_access_cache()
         store.invalidate_team_cache()

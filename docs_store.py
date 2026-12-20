@@ -1,7 +1,10 @@
 """Managed team documents (AGENTS.md, team_rules, role profiles), revision history, external-change detection, .ai read-only inspection, and safe AGENTS.md single-file git commit."""
 
 import difflib
+import os
 import re
+import sqlite3
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -27,7 +30,9 @@ from doc_engine.text_ops import (
     _extract_independent,
     _extract_sections,
     _extract_shared,
+    _insert_shared_block,
     _insert_text_at_position,
+    _inspect_shared_markers,
     _intraline_segments,
     _normalize_plain,
     _normalize_skeleton,
@@ -64,9 +69,20 @@ def _doc_path(workspace, doc_key, worktree=''):
     return root / '.team-hub' / 'roles' / spec['filename']
 
 
+def _canonical_worktree_target(workspace, wt_rel):
+    raw = (wt_rel or '').strip() if isinstance(wt_rel, str) else ''
+    p = _doc_path(workspace, 'agents', raw)
+    root = Path(workspace).resolve()
+    rel_dir = p.parent.relative_to(root).as_posix()
+    canon_rel = '' if rel_dir == '.' else rel_dir
+    canon_key = os.path.normcase(str(p.resolve()))
+    return canon_rel, p, canon_key
+
+
 class DocStore:
     def __init__(self, store):
         self.store = store
+        self._write_lock = threading.RLock()
         with store.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS doc_revisions (
@@ -221,7 +237,7 @@ class DocStore:
     def get_doc(self, team_id, doc_key, worktree=''):
         spec = self._validate_doc_key(doc_key)
         target = worktree if doc_key == 'agents' else ''
-        with self.store.connect() as db:
+        with self._write_lock, self.store.connect() as db:
             team = self.store.teams.get(db, team_id)
             if not team or not team['workspace']:
                 raise Conflict('该 Team 尚未配置工作区。')
@@ -292,7 +308,7 @@ class DocStore:
     def accept_external(self, team_id, doc_key, worktree=''):
         self._validate_doc_key(doc_key)
         target = worktree if doc_key == 'agents' else ''
-        with self.store.connect() as db:
+        with self._write_lock, self.store.connect() as db:
             team = self.store.teams.get(db, team_id)
             if not team or not team['workspace']:
                 raise Conflict('该 Team 尚未配置工作区。')
@@ -313,7 +329,7 @@ class DocStore:
         if content_clean and not content_clean.endswith('\n'):
             content_clean += '\n'
         target = worktree if doc_key == 'agents' else ''
-        with self.store.connect() as db:
+        with self._write_lock, self.store.connect() as db:
             team = self.store.teams.get(db, team_id)
             if not team or not team['workspace']:
                 raise Conflict('该 Team 尚未配置工作区。')
@@ -390,7 +406,7 @@ class DocStore:
         spec = self._validate_doc_key(doc_key)
         if not spec['has_default']:
             raise Conflict('AGENTS.md 不设默认值，不支持恢复默认。')
-        with self.store.connect() as db:
+        with self._write_lock, self.store.connect() as db:
             team = self.store.teams.get(db, team_id)
             if not team or not team['workspace']:
                 raise Conflict('该 Team 尚未配置工作区。')
@@ -423,17 +439,22 @@ class DocStore:
             note=f"回档至历史版本 #{rev['id']}",
         )
 
-    def _archive_external_if_needed(self, db, team_id, doc_key, target, path):
-        if not path.is_file():
-            return ''
-        prev = path.read_text(encoding='utf-8', errors='replace')
+    def _archive_external_snapshot(self, db, team_id, doc_key, target, prev):
         b = db.execute(
             'SELECT content_hash FROM doc_baselines WHERE team_id=? AND doc_key=? AND target=?',
             (team_id, doc_key, target),
         ).fetchone()
-        if b and b['content_hash'] != sha256_text(prev):
+        if b is None:
+            self._record_revision(db, team_id, doc_key, target, prev, 'initial', '覆盖前自动留存原始版本')
+        elif b['content_hash'] != sha256_text(prev):
             self._record_revision(db, team_id, doc_key, target, prev, 'external', '覆盖前自动留存外部版本')
         return prev
+
+    def _archive_external_if_needed(self, db, team_id, doc_key, target, path):
+        if not path.is_file():
+            return ''
+        prev = path.read_text(encoding='utf-8', errors='replace')
+        return self._archive_external_snapshot(db, team_id, doc_key, target, prev)
 
     @staticmethod
     def _require_git_identity_for_commit(team, targets, commit_worktrees=None, *, auto_commit=False):
@@ -476,8 +497,11 @@ class DocStore:
             ag_path = Path(wt['path']) / 'AGENTS.md'
             exists = ag_path.is_file()
             text = ag_path.read_text(encoding='utf-8', errors='replace') if exists else ''
+            marker_info = _inspect_shared_markers(text) if exists else {
+                'state': 'none', 'start': -1, 'end': -1, 'body': '', 'reason': '',
+            }
             group = _classify_worktree(wt, text)
-            extracted = _extract_shared(text) if exists else None
+            extracted = (marker_info['start'], marker_info['end'], marker_info['body']) if marker_info['state'] == 'valid' else None
             shared_body = extracted[2] if extracted else ''
             shared_hash = sha256_text(shared_body)[:12] if extracted else ''
             sections = _extract_sections(text) if exists else []
@@ -496,6 +520,8 @@ class DocStore:
                 'group': group,
                 'group_label': GROUP_LABELS[group],
                 'has_shared': bool(extracted),
+                'shared_marker_state': marker_info['state'],
+                'shared_marker_error': marker_info['reason'],
                 'shared_hash': shared_hash,
                 'sections': sections,
                 'shared_status': 'na',
@@ -504,6 +530,7 @@ class DocStore:
 
         canonical_hash = ''
         canonical_wt = ''
+        canonical_label = ''
         canonical_shared = ''
         if shared_hashes:
             top_count = shared_hashes.most_common(1)[0][1]
@@ -517,6 +544,7 @@ class DocStore:
                     if h in candidates:
                         canonical_wt, canonical_hash, canonical_shared = rel, h, body
                         break
+            canonical_label = '总工作区' if canonical_wt == '' else canonical_wt
 
         synced_count = 0
         drifted_count = 0
@@ -533,8 +561,8 @@ class DocStore:
                 diff_lines = list(difflib.unified_diff(
                     canonical_shared.splitlines(),
                     body.splitlines(),
-                    fromfile=f'{canonical_wt} (基准共享块)',
-                    tofile=f'{item["relative"]} (当前共享块)',
+                    fromfile=f'{canonical_label} (基准共享块)',
+                    tofile=f'{item["label"]} (当前共享块)',
                     lineterm='',
                     n=2,
                 ))
@@ -549,43 +577,197 @@ class DocStore:
                 'synced_count': synced_count,
                 'drifted_count': drifted_count,
                 'canonical_worktree': canonical_wt,
+                'canonical_label': canonical_label,
                 'canonical_hash': canonical_hash,
                 'canonical_shared': canonical_shared,
             },
         }
 
-    def save_shared_block(self, team_id, shared_content, target_worktrees, commit_worktrees=None, note=''):
+    def save_shared_block(self, team_id, shared_content, target_worktrees, commit_worktrees=None, note='',
+                          insert_targets=None):
         if not isinstance(shared_content, str) or not shared_content.strip():
             raise ValueError('共享块正文不能为空。')
-        targets = list(dict.fromkeys(target_worktrees or []))
-        if not targets:
-            raise ValueError('请至少选择一个目标工作树。')
         shared_clean = shared_content.replace('\r\n', '\n').strip()
-        with self.store.connect() as db:
-            team = self.store.teams.get(db, team_id)
-            if not team or not team['workspace']:
-                raise Conflict('该 Team 尚未配置工作区。')
-            self._require_git_identity_for_commit(team, targets, commit_worktrees or [])
-            workspace = Path(team['workspace']).resolve()
-            synced = []
-            for wt_rel in targets:
-                p = _doc_path(workspace, 'agents', wt_rel)
-                if not p.is_file():
-                    raise Conflict(f'工作树「{wt_rel or "总工作区"}」不存在 AGENTS.md。')
-                prev = self._archive_external_if_needed(db, team_id, 'agents', wt_rel, p)
-                new_text = _replace_shared(prev, shared_clean)
-                if new_text is None:
-                    raise Conflict(f'工作树「{wt_rel or "总工作区"}」不含 <!-- SHARED-START --> 标记，已跳过以防覆盖独立规范。')
-                write_file(p, new_text.encode('utf-8'))
-                digest = self._record_revision(db, team_id, 'agents', wt_rel, new_text, 'hub', note or '共享块批量同步')
-                self._set_baseline(db, team_id, 'agents', wt_rel, digest)
-                synced.append(wt_rel)
-            commits = self._commit_selected_worktrees(
-                team, workspace, synced, commit_worktrees,
-                message='docs(agents): sync shared AGENTS.md block via Team Hub',
-            )
-            db.commit()
-            return {'saved': True, 'synced': synced, 'commits': commits}
+        if SHARED_START in shared_clean or SHARED_END in shared_clean:
+            raise ValueError('共享规范正文无需包含 <!-- SHARED-START --> 或 <!-- SHARED-END --> 标记，保存时会自动包裹。')
+
+        raw_replace = list(target_worktrees or [])
+        raw_insert = list(insert_targets or [])
+        if not raw_replace and not raw_insert:
+            raise ValueError('请至少选择一个目标工作树。')
+
+        with self._write_lock:
+            with self.store.connect() as db:
+                team = self.store.teams.get(db, team_id)
+                if not team or not team['workspace']:
+                    raise Conflict('该 Team 尚未配置工作区。')
+                workspace = Path(team['workspace']).resolve()
+
+                replace_entries = []
+                replace_keys = set()
+                for raw_wt in raw_replace:
+                    canon_rel, p, key = _canonical_worktree_target(workspace, raw_wt)
+                    if key in replace_keys:
+                        continue
+                    replace_keys.add(key)
+                    replace_entries.append((canon_rel, p))
+
+                insert_entries = []
+                insert_keys = set()
+                for raw_item in raw_insert:
+                    if not isinstance(raw_item, dict):
+                        raise ValueError('插入目标格式无效。')
+                    canon_rel, p, key = _canonical_worktree_target(workspace, raw_item.get('worktree', ''))
+                    if key in replace_keys or key in insert_keys:
+                        raise ValueError(f'工作树「{canon_rel or "总工作区"}」在同步目标中重复出现。')
+                    insert_keys.add(key)
+                    pos = (raw_item.get('position') or 'end').strip()
+                    if pos not in ('start', 'end', 'before_section', 'after_section'):
+                        raise ValueError('不支持的共享区插入位置。')
+                    insert_entries.append({
+                        'worktree': canon_rel,
+                        'path': p,
+                        'position': pos,
+                        'section_heading': (raw_item.get('section_heading') or '').strip(),
+                    })
+
+                all_targets = [wt for wt, _ in replace_entries] + [s['worktree'] for s in insert_entries]
+                norm_commits = []
+                for raw_c in (commit_worktrees or []):
+                    c_rel, _, _ = _canonical_worktree_target(workspace, raw_c)
+                    if c_rel not in norm_commits:
+                        norm_commits.append(c_rel)
+                self._require_git_identity_for_commit(team, all_targets, norm_commits)
+
+                # Pre-validate all targets with exact raw-byte snapshots before touching disk.
+                planned = []
+                for wt_rel, p in replace_entries:
+                    label = wt_rel or '总工作区'
+                    if not p.is_file():
+                        raise Conflict(f'工作树「{label}」不存在 AGENTS.md。')
+                    before_bytes = p.read_bytes()
+                    prev = before_bytes.decode('utf-8', errors='replace').replace('\r\n', '\n')
+                    marker_info = _inspect_shared_markers(prev)
+                    if marker_info['state'] == 'invalid':
+                        raise Conflict(
+                            f'工作树「{label}」的共享规范标记结构异常（{marker_info["reason"]}），已拦截同步以防破坏正文，请先手工修复标记。'
+                        )
+                    if marker_info['state'] != 'valid':
+                        raise Conflict(f'工作树「{label}」不含 <!-- SHARED-START --> 标记，已跳过以防覆盖独立规范。')
+                    new_text = _replace_shared(prev, shared_clean)
+                    planned.append((wt_rel, p, before_bytes, prev, new_text, new_text.encode('utf-8'), False))
+
+                for spec in insert_entries:
+                    wt_rel = spec['worktree']
+                    p = spec['path']
+                    label = wt_rel or '总工作区'
+                    if not p.parent.is_dir():
+                        raise Conflict(f'工作树「{label}」目录不存在。')
+                    before_bytes = p.read_bytes() if p.is_file() else None
+                    prev = before_bytes.decode('utf-8', errors='replace').replace('\r\n', '\n') if before_bytes is not None else ''
+                    marker_info = _inspect_shared_markers(prev)
+                    if marker_info['state'] == 'valid':
+                        raise Conflict(f'工作树「{label}」已包含共享规范标记，请刷新后重试。')
+                    if marker_info['state'] == 'invalid':
+                        raise Conflict(
+                            f'工作树「{label}」存在异常的共享规范标记（{marker_info["reason"]}），已拦截插入以防破坏正文，请先手工修复。'
+                        )
+                    new_text = _insert_shared_block(
+                        prev, shared_clean,
+                        position=spec['position'],
+                        section_heading=spec['section_heading'],
+                    )
+                    if new_text is None:
+                        heading = spec['section_heading'] or '(未指定)'
+                        raise Conflict(f'工作树「{label}」未找到小节「## {heading}」，请刷新后重选插入位置。')
+                    planned.append((wt_rel, p, before_bytes, prev, new_text, new_text.encode('utf-8'), True))
+
+                # Unified compensable boundary: disk writes + DB revisions/baselines + DB commit.
+                # Git commits still run separately AFTER DB commit succeeds.
+                disk_written = []
+                synced = []
+                inserted = []
+                try:
+                    for item in planned:
+                        wt_rel, p, before_bytes, prev, new_text, after_bytes, is_insert = item
+                        label = wt_rel or '总工作区'
+                        live_bytes = p.read_bytes() if p.is_file() else None
+                        if live_bytes != before_bytes:
+                            raise Conflict(
+                                f'工作树「{label}」的 AGENTS.md 在写入前已被外部修改，已中止并回滚本次变更，请刷新后重试。'
+                            )
+                        write_file(p, after_bytes)
+                        disk_written.append(item)
+
+                    for wt_rel, p, before_bytes, prev, new_text, after_bytes, is_insert in disk_written:
+                        if before_bytes is not None:
+                            self._archive_external_snapshot(db, team_id, 'agents', wt_rel, prev)
+                        default_note = '插入共享规范块' if is_insert else '共享块批量同步'
+                        digest = self._record_revision(
+                            db, team_id, 'agents', wt_rel, new_text, 'hub', note or default_note,
+                        )
+                        self._set_baseline(db, team_id, 'agents', wt_rel, digest)
+                        synced.append(wt_rel)
+                        if is_insert:
+                            inserted.append(wt_rel)
+                    db.commit()
+                except Exception as exc:
+                    unrestored = []
+                    skipped_external = []
+                    for item in reversed(disk_written):
+                        wt_rel, p, before_bytes, prev, new_text, after_bytes, is_insert = item
+                        try:
+                            cur_bytes = p.read_bytes() if p.is_file() else None
+                            if cur_bytes == after_bytes:
+                                write_file(p, before_bytes)
+                            else:
+                                skipped_external.append(item)
+                        except OSError:
+                            unrestored.append(item)
+                    try:
+                        db.rollback()
+                    except sqlite3.Error:
+                        pass
+                    if unrestored:
+                        persisted_partial = False
+                        try:
+                            for wt_rel, p, before_bytes, prev, new_text, after_bytes, is_insert in reversed(unrestored):
+                                if before_bytes is not None:
+                                    self._archive_external_snapshot(db, team_id, 'agents', wt_rel, prev)
+                                default_note = '插入共享规范块（部分失败后保留）' if is_insert else '共享块批量同步（部分失败后保留）'
+                                digest = self._record_revision(
+                                    db, team_id, 'agents', wt_rel, new_text, 'hub', note or default_note,
+                                )
+                                self._set_baseline(db, team_id, 'agents', wt_rel, digest)
+                            db.commit()
+                            persisted_partial = True
+                        except Exception:
+                            try:
+                                db.rollback()
+                            except sqlite3.Error:
+                                pass
+                        if not persisted_partial:
+                            labels = '、'.join((it[0] or '总工作区') for it in reversed(unrestored))
+                            raise Conflict(
+                                f'同步写入或记录历史失败（{exc}），且以下工作区文件未能自动回滚，请手工核对：{labels}'
+                            ) from exc
+                    if skipped_external:
+                        labels = '、'.join((it[0] or '总工作区') for it in reversed(skipped_external))
+                        raise Conflict(
+                            f'同步失败（{exc}），以下工作区文件因期间发生外部改动未执行回滚覆盖，请刷新核对：{labels}'
+                        ) from exc
+                    raise
+
+                commit_msg = (
+                    'docs(agents): add shared AGENTS.md block via Team Hub'
+                    if inserted and not replace_entries
+                    else 'docs(agents): sync shared AGENTS.md block via Team Hub'
+                )
+                commits = self._commit_selected_worktrees(
+                    team, workspace, synced, norm_commits,
+                    message=commit_msg,
+                )
+                return {'saved': True, 'synced': synced, 'inserted': inserted, 'commits': commits}
 
     def find_similar_clauses(self, team_id, query, min_score=0.55, source_worktree=None):
         q = (query or '').strip()
@@ -659,7 +841,7 @@ class DocStore:
                 'expected': item.get('expected_text', ''),
             })
 
-        with self.store.connect() as db:
+        with self._write_lock, self.store.connect() as db:
             team = self.store.teams.get(db, team_id)
             if not team or not team['workspace']:
                 raise Conflict('该 Team 尚未配置工作区。')
@@ -728,7 +910,7 @@ class DocStore:
                 'expected': item.get('expected_text', ''),
             })
 
-        with self.store.connect() as db:
+        with self._write_lock, self.store.connect() as db:
             team = self.store.teams.get(db, team_id)
             if not team or not team['workspace']:
                 raise Conflict('该 Team 尚未配置工作区。')
@@ -829,7 +1011,7 @@ class DocStore:
         targets = list(dict.fromkeys(worktrees or []))
         if not targets:
             raise ValueError('请至少选择一个要写入的工作树。')
-        with self.store.connect() as db:
+        with self._write_lock, self.store.connect() as db:
             team = self.store.teams.get(db, team_id)
             if not team or not team['workspace']:
                 raise Conflict('该 Team 尚未配置工作区。')

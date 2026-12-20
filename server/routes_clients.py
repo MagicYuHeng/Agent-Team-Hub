@@ -1,5 +1,6 @@
 """Client runtime HTTP route handlers (/antigravity/*, /acp/*, /agy-cli/*, /desktop/*, /project/*)."""
 
+import hashlib
 import secrets
 import time
 import uuid
@@ -367,6 +368,7 @@ def handle_desktop_request(handler):
             member = restored['member']
             previous = server.members.get(member)
             if previous and previous[0] != instance:
+                server.settle_desktop_claim(member, previous[0])
                 store.interrupt_member(member, previous[0])
             server.members[member] = (instance, time.monotonic(), True)
             handler.respond(200, restored)
@@ -387,6 +389,7 @@ def handle_desktop_request(handler):
             session_id = str(uuid.UUID(required_text(body, 'session_id', 36))) if raw_session is not None else None
             store.teams.bind(member, instance, body.get('code'), session_id)
             if binding and binding[0] != instance:
+                server.settle_desktop_claim(member, binding[0])
                 store.interrupt_member(member, binding[0])
             server.members[member] = (instance, time.monotonic(), True)
             handler.respond(200, {'bound': True, 'member': member, 'team': team['name']})
@@ -399,6 +402,98 @@ def handle_desktop_request(handler):
             message = store.inbox(team['id']) if team['captain'] == member else None
             handler.respond(200, {'task': dict(task) if task else None, 'message': message,
                                   'delivery': store.messages.next(team['id'], member)})
+            return
+        if action == 'claim':
+            raw_id = body.get('id')
+            msg_id = required_text(body, 'id', 128) if raw_id is not None else None
+            raw_cid = body.get('claim_id')
+            claim_id = required_text(body, 'claim_id', 64) if raw_cid is not None else str(uuid.uuid4())
+            existing = server.desktop_claims.get(member)
+            if existing is not None:
+                if (
+                    existing['instance'] == instance
+                    and existing['claim_id'] == claim_id
+                    and (msg_id is None or existing['id'] == msg_id)
+                ):
+                    cur_state = store.messages.message_delivery_state(existing['team_id'], member, existing['id'])
+                    if cur_state == 'submitting':
+                        existing['expires_at'] = time.monotonic() + float(getattr(server, 'desktop_claim_ttl', 15.0))
+                        handler.respond(200, {'delivery': existing['delivery'], 'claim_id': claim_id})
+                        return
+                    if cur_state == 'cancel_requested':
+                        server.settle_desktop_claim(member, instance)
+                    else:
+                        server.desktop_claims.pop(member, None)
+                    handler.respond(200, {'delivery': None, 'claim_id': claim_id})
+                    return
+                server.settle_desktop_claim(member)
+                if member in server.desktop_claims:
+                    raise Conflict('上一条管道预留暂未完成结算，请稍后重试。')
+            delivery = store.messages.claim_desktop_pipe(team['id'], member, message_id=msg_id)
+            if delivery:
+                server.desktop_claims[member] = {
+                    'id': delivery['id'],
+                    'team_id': team['id'],
+                    'instance': instance,
+                    'claim_id': claim_id,
+                    'revision': delivery['revision'],
+                    'delivery': delivery,
+                    'expires_at': time.monotonic() + float(getattr(server, 'desktop_claim_ttl', 15.0)),
+                }
+            handler.respond(200, {'delivery': delivery, 'claim_id': claim_id})
+            return
+        if action == 'release':
+            msg_id = required_text(body, 'id', 128)
+            rev = body.get('revision', 0)
+            if type(rev) is not int or rev < 0:
+                raise ValueError('Invalid message revision.')
+            outcome = body.get('outcome', 'failed')
+            if outcome not in ('failed', 'unconfirmed'):
+                raise ValueError('Expected failed or unconfirmed.')
+            raw_cid = body.get('claim_id')
+            claim_id = required_text(body, 'claim_id', 64) if raw_cid is not None else None
+            active = server.desktop_claims.get(member)
+            if (
+                not active
+                or active['instance'] != instance
+                or active['id'] != msg_id
+                or active['team_id'] != team['id']
+                or (claim_id is not None and active['claim_id'] != claim_id)
+                or (claim_id is None and active['claim_id'] is not None)
+            ):
+                handler.respond(409, {'error': '当前管道预留已失效或不属于此尝试。'})
+                return
+            state = store.messages.finish_desktop_pipe(team['id'], member, msg_id, rev, outcome)
+            if state not in ('submitting', 'cancel_requested') and server.desktop_claims.get(member) is active:
+                server.desktop_claims.pop(member, None)
+            handler.respond(200, {'status': state})
+            return
+        if action == 'received':
+            msg_id = required_text(body, 'id', 128)
+            raw_cid = body.get('claim_id')
+            claim_id = required_text(body, 'claim_id', 64) if raw_cid is not None else None
+            active = server.desktop_claims.get(member)
+            matched_active = None
+            if active is not None and active['id'] == msg_id:
+                if active['instance'] != instance or (active['claim_id'] is not None and claim_id != active['claim_id']):
+                    handler.respond(409, {'accepted': False, 'error': '旧回执与当前管道预留不匹配。'})
+                    return
+                matched_active = active
+            elif claim_id is not None:
+                # Client sent a claim_id for a reservation that already expired or never belonged to this claim.
+                cur_state = store.messages.message_delivery_state(team['id'], member, msg_id)
+                if cur_state != 'accepted':
+                    handler.respond(409, {'accepted': False, 'error': '该次管道预留已过期或已结算。'})
+                    return
+            ok = store.messages.received(team['id'], member, msg_id, body.get('revision'))
+            if matched_active is not None and server.desktop_claims.get(member) is matched_active:
+                if ok:
+                    server.desktop_claims.pop(member, None)
+                else:
+                    cur_state = store.messages.message_delivery_state(team['id'], member, msg_id)
+                    if cur_state not in ('submitting', 'cancel_requested'):
+                        server.desktop_claims.pop(member, None)
+            handler.respond(200 if ok else 409, {'accepted': ok})
             return
         if action == 'complete':
             task_id = required_text(body, 'task_id', 36)
@@ -424,6 +519,176 @@ def handle_desktop_request(handler):
         handle_peer_roster(handler, *roster_req)
     elif peer_response is not None:
         handler.respond(*peer_response)
+
+
+def handle_claude_hook_request(handler):
+    """Handle Claude Code / Claude Desktop local HTTP Hooks (PostToolUse + Stop).
+
+    Routes:
+      POST /hook/claude/global    (user-level ~/.claude/settings.json)
+      POST /hook/claude/<team_id> (project-level .claude/settings.local.json)
+
+    Always fails open with HTTP 200 {} for unbound sessions, large payloads,
+    cross-team mismatches, or stop_hook_active loops.
+    """
+    scope = handler.path[len('/hook/claude/'):]
+    is_global = (scope == 'global')
+    if not is_global:
+        if not scope.isdigit():
+            handler.respond(200, {})
+            return
+        scoped_team_id = int(scope)
+    else:
+        scoped_team_id = None
+
+    try:
+        content_len = int(handler.headers.get('Content-Length', '0') or '0')
+    except ValueError:
+        handler.close_connection = True
+        handler.respond(200, {})
+        return
+    if content_len <= 0 or content_len > 8 * 1024 * 1024:
+        # Never block Claude on oversized tool_response bodies (e.g., huge Read output).
+        handler.close_connection = True
+        handler.respond(200, {})
+        return
+    try:
+        body = handler.read_json(max_bytes=8 * 1024 * 1024)
+    except (ValueError, UnicodeError, OSError):
+        handler.respond(200, {})
+        return
+
+    event = body.get('hook_event_name') or body.get('event')
+    if event not in ('PostToolUse', 'Stop'):
+        handler.respond(200, {})
+        return
+    raw_session = body.get('session_id')
+    if not isinstance(raw_session, str) or not raw_session.strip():
+        handler.respond(200, {})
+        return
+    try:
+        session_id = str(uuid.UUID(raw_session.strip()))
+    except ValueError:
+        handler.respond(200, {})
+        return
+
+    stop_active = bool(body.get('stop_hook_active'))
+    tool_use_id = body.get('tool_use_id')
+    tool_use_id = tool_use_id.strip() if isinstance(tool_use_id, str) and tool_use_id.strip() else None
+    last_msg = body.get('last_assistant_message')
+    stop_msg_hash = (
+        hashlib.sha256(last_msg.encode('utf-8', errors='replace')).hexdigest()[:16]
+        if isinstance(last_msg, str) and last_msg.strip()
+        else None
+    )
+    cwd = body.get('cwd')
+    paths = [cwd] if isinstance(cwd, str) and cwd.strip() else []
+    server = handler.server
+    store = server.store
+
+    with server.members_lock:
+        server.expire_members()
+        with store.connect() as db:
+            deployed = None
+            if not is_global:
+                if not paths:
+                    handler.respond(200, {})
+                    return
+                deployed = store.projects.deployed_team(db, scoped_team_id, paths)
+                if not deployed:
+                    handler.respond(200, {})
+                    return
+            row = db.execute(
+                'SELECT name FROM member_controls WHERE claude_session_id=?',
+                (session_id,),
+            ).fetchone()
+            if not row:
+                handler.respond(200, {})
+                return
+            member = row[0]
+            team = store.teams.member_team(member, db)
+            is_codex = db.execute('SELECT 1 FROM codex_bindings WHERE member=?', (member,)).fetchone() is not None
+            if not team or is_codex:
+                handler.respond(200, {})
+                return
+            if deployed is not None and deployed['id'] != team['id']:
+                handler.respond(200, {})
+                return
+            if event == 'Stop' and stop_active:
+                handler.respond(200, {})
+                return
+            now_wall = time.time()
+            if is_global:
+                db.execute(
+                    '''INSERT INTO project_hook_events VALUES (?,?,?,?)
+                       ON CONFLICT(team_id,product) DO UPDATE SET last_seen=excluded.last_seen,event=excluded.event''',
+                    (0, f'claude_global:{event}', now_wall, f'{server.server_port}:{HOOK_SCHEMA_VERSION}:{event}'),
+                )
+            if not is_non_structured(team):
+                db.execute(
+                    '''INSERT INTO project_hook_events VALUES (?,?,?,?)
+                       ON CONFLICT(team_id,product) DO UPDATE SET last_seen=excluded.last_seen,event=excluded.event''',
+                    (team['id'], 'claude', now_wall, event),
+                )
+
+        # Deduplicate dual-scope (global + project) firings for the same host event so one event claims at most one message.
+        now_mono = time.monotonic()
+        dedupe = server.claude_hook_dedupe
+        for k in [k for k, v in dedupe.items() if v[1] <= now_mono]:
+            dedupe.pop(k, None)
+        if event == 'PostToolUse' and tool_use_id:
+            tu_key = ('tu', session_id, tool_use_id)
+            if tu_key in dedupe:
+                handler.respond(200, {})
+                return
+        if event == 'Stop' and stop_msg_hash:
+            sm_key = ('stop_msg', session_id, stop_msg_hash)
+            prev = dedupe.get(sm_key)
+            if prev and prev[0] != scope:
+                handler.respond(200, {})
+                return
+        scope_key = ('scope', session_id, event)
+        prev_scope = dedupe.get(scope_key)
+        if prev_scope and prev_scope[0] != scope:
+            handler.respond(200, {})
+            return
+
+        delivery = store.messages.claim_hook_handoff(team['id'], member, modes=('auto', 'steer'))
+        if not delivery:
+            handler.respond(200, {})
+            return
+
+        if event == 'PostToolUse' and tool_use_id:
+            dedupe[('tu', session_id, tool_use_id)] = (scope, now_mono + 60.0)
+        if event == 'Stop' and stop_msg_hash:
+            dedupe[('stop_msg', session_id, stop_msg_hash)] = (scope, now_mono + 5.0)
+        dedupe[scope_key] = (scope, now_mono + 1.5)
+
+        if event == 'PostToolUse':
+            payload = {
+                'hookSpecificOutput': {
+                    'hookEventName': 'PostToolUse',
+                    'additionalContext': delivery['prompt'],
+                }
+            }
+        else:
+            payload = {
+                'decision': 'block',
+                'reason': delivery['prompt'],
+            }
+        try:
+            handler.respond(200, payload)
+        except OSError:
+            store.messages.finalize_codex_hook(team['id'], member, delivery['id'], delivery['revision'], 'unconfirmed')
+            raise
+        store.messages.finalize_codex_hook(team['id'], member, delivery['id'], delivery['revision'], 'accepted')
+
+    try:
+        from probes.desktop_member import trace
+        trace('peer_hook_delivered', session=session_id[:8], member=member,
+              msg_id=delivery['id'], hook_event=event, scope=scope)
+    except Exception:
+        pass
 
 
 def handle_project_request(handler):

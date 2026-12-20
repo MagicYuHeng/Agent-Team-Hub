@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,7 @@ from server.routes_clients import (
     handle_acp_request,
     handle_agy_cli_request,
     handle_antigravity_request,
+    handle_claude_hook_request,
     handle_desktop_request,
     handle_peer_request,
     handle_project_request,
@@ -90,12 +92,39 @@ class HubServer(ThreadingHTTPServer):
         self.codex_hook_sessions = {}
         self.codex_active_turns = {}
         self.codex_mcp_last_seen = 0.0
+        self.claude_hook_dedupe = {}
+        self.desktop_claims = {}
+        self.desktop_claim_ttl = 15.0
         super().__init__(address, HubHandler)
+
+    def settle_desktop_claim(self, member, instance=None):
+        rec = self.desktop_claims.get(member)
+        if not rec:
+            return False
+        if instance is not None and rec['instance'] != instance:
+            return False
+        try:
+            settled = self.store.messages.settle_unconfirmed_desktop_claim(rec['team_id'], member, rec['id'])
+        except sqlite3.Error as exc:
+            logging.warning('Transient DB error settling desktop claim for %s (%s); retaining for retry.',
+                            member, type(exc).__name__)
+            return False
+        if self.desktop_claims.get(member) is rec:
+            self.desktop_claims.pop(member, None)
+        return settled
+
+    def expire_desktop_claims(self, now=None):
+        now = time.monotonic() if now is None else now
+        for member, rec in list(self.desktop_claims.items()):
+            owner = self.members.get(member)
+            if rec['expires_at'] <= now or not owner or owner[0] != rec['instance']:
+                self.settle_desktop_claim(member, rec['instance'])
 
     def clear_detached_sessions(self, members=(), threads=()):
         member_set = set(members or ())
         thread_set = set(threads or ())
         for m in member_set:
+            self.settle_desktop_claim(m)
             self.members.pop(m, None)
         if member_set or thread_set:
             self.tool_tickets = {
@@ -149,10 +178,13 @@ class HubServer(ThreadingHTTPServer):
         now = time.monotonic()
         self.tool_tickets = {key: ticket for key, ticket in self.tool_tickets.items() if ticket[2] > now}
         self.antigravity_proofs = {key: proof for key, proof in self.antigravity_proofs.items() if proof[1] > now}
+        self.claude_hook_dedupe = {key: val for key, val in self.claude_hook_dedupe.items() if val[1] > now}
         for name, (instance, last_seen, _) in list(self.members.items()):
             if now - last_seen > 60:
+                self.settle_desktop_claim(name, instance)
                 self.store.interrupt_member(name, instance)
                 del self.members[name]
+        self.expire_desktop_claims(now)
 
     def service_actions(self):
         with self.members_lock:
@@ -243,10 +275,10 @@ class HubHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def read_json(self):
+    def read_json(self, max_bytes=64 * 1024):
         size = int(self.headers.get('Content-Length', '0'))
-        if not 0 < size <= 64 * 1024:
-            raise ValueError('Request body must be between 1 byte and 64 KiB.')
+        if not 0 < size <= max_bytes:
+            raise ValueError(f'Request body must be between 1 byte and {max_bytes} bytes.')
         body = json.loads(self.rfile.read(size))
         if not isinstance(body, dict):
             raise ValueError('Expected a JSON object.')
@@ -299,6 +331,8 @@ class HubHandler(BaseHTTPRequestHandler):
                 self.agy_cli_request()
             elif self.path.startswith('/desktop/'):
                 self.desktop_request()
+            elif self.path.startswith('/hook/claude/'):
+                handle_claude_hook_request(self)
             elif self.path.startswith('/project/'):
                 self.project_request()
             else:
@@ -307,6 +341,9 @@ class HubHandler(BaseHTTPRequestHandler):
             self.respond(409, {'error': str(error)})
         except (ValueError, UnicodeError, OSError) as error:
             self.respond(400, {'error': str(error)})
+        except sqlite3.Error as error:
+            logging.warning('Transient database error on %s (%s)', self.path, type(error).__name__)
+            self.respond(500, {'error': '本机数据库暂时繁忙，请稍后重试。'})
 
     def serve_console(self, route=None):
         filename, content_type = CONSOLE_FILES[route or self.path]

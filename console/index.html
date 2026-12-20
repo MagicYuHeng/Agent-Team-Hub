@@ -375,8 +375,8 @@
                 <div class="insp-controls">
                   <p id="sync-summary" class="muted-label"></p>
                   <div class="insp-toolbar">
-                    <div class="link-group">
-                      <button id="sync-write-all" type="button" class="btn-link">全选写入</button>
+                    <div id="sync-batch-actions" class="link-group">
+                      <button id="sync-write-all" type="button" class="btn-link">全选已加入</button>
                       <button id="sync-commit-all" type="button" class="btn-link">全选提交</button>
                       <button id="sync-commit-none" type="button" class="btn-link">清空提交</button>
                     </div>
@@ -388,7 +388,7 @@
 
                 <div id="sync-footer" class="insp-footer" hidden>
                   <p id="sync-error" class="field-error" role="alert"></p>
-                  <span class="muted-label">勾选后点击左侧「同步保存」执行</span>
+                  <span id="sync-footer-hint" class="muted-label">勾选后点击左侧「同步保存」执行</span>
                 </div>
               </div>
             </aside>

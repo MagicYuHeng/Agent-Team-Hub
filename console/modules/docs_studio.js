@@ -18,7 +18,7 @@ import {
 import { closeInlineDiff, initDocsDiffEvents, openInlineDiff } from './docs_diff.js';
 
 let activeDocKey = 'agents';     // 'agents' | 'team_rules' | 'captain' | 'worker' | 'reviewer' | 'helper'
-let activeAgentsMode = 'shared'; // 'shared' | 'worktree'
+let activeAgentsMode = 'shared'; // 'shared' | 'create_shared' | 'worktree'
 let activeDocWorktree = '';
 let activeInspector = 'history'; // 'history' | 'similar' | 'append' | 'sync'
 let currentDocData = null;
@@ -36,6 +36,9 @@ export function hasAgentsOverview() {
 
 export function resetDocsOverview() {
   agentsOverview = null;
+  if (activeAgentsMode === 'create_shared') {
+    activeAgentsMode = 'shared';
+  }
 }
 
 export function setActiveDocWorktree(wt) {
@@ -93,6 +96,17 @@ export function renderLeftRail(team) {
       activeAgentsMode = 'shared';
       loadDocsStudio();
     });
+    li.append(btn);
+    nodes.push(li);
+  } else if (wts.length > 0) {
+    const li = el('li');
+    const btn = el('button', 'tree-item-btn tree-shared');
+    btn.type = 'button';
+    btn.setAttribute('aria-current', String(activeDocKey === 'agents' && activeAgentsMode === 'create_shared'));
+    const main = el('span', 'tree-main');
+    main.append(el('span', 'tree-title', '+ 创建 AGENTS.md 共享区'));
+    btn.append(main);
+    btn.addEventListener('click', () => enterCreateSharedMode());
     li.append(btn);
     nodes.push(li);
   }
@@ -215,75 +229,240 @@ function triggerSimilarFromHunk(oldText, newText, mode) {
   runSimilarSearch();
 }
 
+function enterCreateSharedMode() {
+  const wasCreate = activeDocKey === 'agents' && activeAgentsMode === 'create_shared';
+  activeDocKey = 'agents';
+  activeAgentsMode = 'create_shared';
+  if (!wasCreate) {
+    const ta = byId('doc-textarea');
+    if (ta) ta.value = '';
+  }
+  loadDocsStudio();
+}
+
+function buildSyncInsertRow(wt) {
+  const row = el('div', 'insp-row');
+  row.dataset.syncKind = 'insert';
+  row.dataset.worktree = wt.relative;
+
+  const top = el('div', 'insp-row-top');
+  const left = el('div', 'insp-row-left');
+  left.append(
+    el('span', wt.exists ? 'dot' : 'dot dot-hollow'),
+    el('strong', '', wt.label),
+  );
+  const isInvalidMarker = wt.shared_marker_state === 'invalid';
+  if (isInvalidMarker) {
+    left.append(el('span', 'status-txt-warn', '标记异常'));
+  } else if (wt.is_root) {
+    left.append(el('span', 'tag-soft', '容器根'));
+  } else if (!wt.exists) {
+    left.append(el('span', 'status-txt-muted', '未建'));
+  }
+
+  const right = el('div', 'insp-row-right');
+  const wLbl = el('label', 'check-inline');
+  const wCb = el('input');
+  wCb.type = 'checkbox';
+  wCb.dataset.role = 'write';
+  wCb.dataset.kind = 'insert';
+  wCb.value = wt.relative;
+  wCb.checked = false;
+  if (isInvalidMarker) {
+    wCb.disabled = true;
+    wLbl.title = wt.shared_marker_error || '存在异常共享标记，请先手工修复';
+  }
+  wLbl.append(wCb, el('span', '', '写'));
+
+  const cLbl = el('label', 'check-inline');
+  const cCb = el('input');
+  cCb.type = 'checkbox';
+  cCb.dataset.role = 'commit';
+  cCb.value = wt.relative;
+  cCb.checked = false;
+  cCb.disabled = true;
+  if (!wt.exists) {
+    cCb.dataset.untracked = '1';
+    cLbl.title = '新建 AGENTS.md 尚未被 Git 跟踪，无法自动提交';
+  }
+  cLbl.append(cCb, el('span', '', '提交'));
+
+  let posBox = null;
+  if (wt.exists) {
+    posBox = el('div', 'insp-insert-pos');
+    posBox.hidden = true;
+
+    const posSel = el('select');
+    posSel.dataset.role = 'insert-pos';
+    posSel.setAttribute('aria-label', `${wt.label} 插入位置`);
+    const sections = wt.sections || [];
+    const posOpts = [
+      ['end', '文件末尾'],
+      ['start', '文件开头'],
+    ];
+    if (sections.length > 0) {
+      posOpts.push(['before_section', '指定 ## 小节前'], ['after_section', '指定 ## 小节后']);
+    }
+    setSelectOptions(posSel, posOpts, 'end');
+
+    const secSel = el('select');
+    secSel.dataset.role = 'insert-section';
+    secSel.setAttribute('aria-label', `${wt.label} 目标小节`);
+    secSel.hidden = true;
+    setSelectOptions(secSel, sections.map(s => [s, `## ${s}`]), sections[0] || '');
+
+    posSel.addEventListener('change', () => {
+      secSel.hidden = !(posSel.value === 'before_section' || posSel.value === 'after_section');
+    });
+    posBox.append(posSel, secSel);
+  } else {
+    posBox = el('div', 'muted-label', '将新建 AGENTS.md 并写入共享区（新文件不自动提交）');
+    posBox.hidden = true;
+  }
+
+  wCb.addEventListener('change', () => {
+    posBox.hidden = !wCb.checked;
+    if (!wCb.checked) {
+      cCb.checked = false;
+      cCb.disabled = true;
+    } else if (wt.exists) {
+      cCb.disabled = false;
+    } else {
+      cCb.checked = false;
+      cCb.disabled = true;
+    }
+  });
+  cCb.addEventListener('change', () => {
+    if (cCb.checked) {
+      wCb.checked = true;
+      posBox.hidden = false;
+    }
+  });
+
+  right.append(wLbl, cLbl);
+  top.append(left, right);
+  row.append(top, posBox);
+  return row;
+}
+
 function renderSyncInspector() {
   const sg = agentsOverview?.shared_group || {};
-  const sharedWts = (agentsOverview?.worktrees || []).filter(w => w.group === 'shared');
+  const allWts = agentsOverview?.worktrees || [];
+  const sharedWts = allWts.filter(w => w.group === 'shared');
+  const unsharedWts = allWts.filter(w => w.group !== 'shared');
   const isSharedMode = activeDocKey === 'agents' && activeAgentsMode === 'shared';
+  const isCreateMode = activeDocKey === 'agents' && activeAgentsMode === 'create_shared';
+  const isEditableSync = isSharedMode || isCreateMode;
+  const canonicalLabel = sg.canonical_label || sg.canonical_worktree || '-';
 
-  byId('sync-summary').textContent = sg.count
-    ? `共享组 ${sg.count} 棵 · ${sg.synced_count} 一致 / ${sg.drifted_count} 漂移`
-    : '暂无共享组工作树';
-  byId('sync-jump-shared').hidden = isSharedMode || !sg.count;
-  byId('sync-footer').hidden = !isSharedMode;
+  if (isCreateMode) {
+    byId('sync-summary').textContent = `尚未建立共享规范 · 共 ${allWts.length} 棵工作树可选`;
+  } else if (sg.count) {
+    byId('sync-summary').textContent = unsharedWts.length
+      ? `共享组 ${sg.count} 棵（${sg.synced_count} 一致 / ${sg.drifted_count} 漂移）· ${unsharedWts.length} 棵未加入`
+      : `共享组 ${sg.count} 棵 · ${sg.synced_count} 一致 / ${sg.drifted_count} 漂移`;
+  } else {
+    byId('sync-summary').textContent = '当前项目尚未建立共享规范';
+  }
+
+  byId('sync-batch-actions').hidden = !isEditableSync;
+  byId('sync-write-all').textContent = isCreateMode ? '全选写入' : '全选已加入';
+  const jumpBtn = byId('sync-jump-shared');
+  jumpBtn.hidden = isEditableSync || !allWts.length;
+  jumpBtn.textContent = sg.count > 0 ? '去改共享规范 →' : '创建共享区 →';
+
+  byId('sync-footer').hidden = !isEditableSync;
+  byId('sync-footer-hint').textContent = isCreateMode
+    ? '勾选并选定插入位置后点击「创建并同步」'
+    : '勾选后点击左侧「同步保存」执行';
   byId('sync-error').textContent = '';
 
   const matrix = byId('sync-wt-matrix');
-  if (!sharedWts.length) {
-    matrix.replaceChildren(el('p', 'muted-label', '未检测到共享组工作树'));
+  if (!isEditableSync && !sharedWts.length) {
+    matrix.replaceChildren(el('p', 'muted-label', '点击上方「创建共享区」为工作区建立 AGENTS.md 共享规范'));
     return;
   }
 
-  matrix.replaceChildren(...sharedWts.map(wt => {
-    const row = el('div', 'insp-row');
-    const top = el('div', 'insp-row-top');
-    const left = el('div', 'insp-row-left');
-    left.append(
-      el('span', wt.shared_status === 'drifted' ? 'dot dot-warn' : 'dot dot-ok'),
-      el('strong', '', wt.label),
-    );
-    if (wt.shared_status === 'drifted') {
-      left.append(el('span', 'status-txt-warn', '漂移'));
-    }
-
-    const right = el('div', 'insp-row-right');
-    if (wt.drift_inline) {
-      const diffBtn = el('button', 'btn-link', '对比');
-      diffBtn.type = 'button';
-      diffBtn.addEventListener('click', () => {
-        openInlineDiff(`漂移对比：基准 (${sg.canonical_worktree}) → ${wt.label}`, wt.drift_inline, { isAgents: true });
-      });
-      right.append(diffBtn);
-    }
-
+  const items = [];
+  if (!isCreateMode && sharedWts.length) {
     if (isSharedMode) {
-      const wLbl = el('label', 'check-inline');
-      const wCb = el('input');
-      wCb.type = 'checkbox';
-      wCb.dataset.role = 'write';
-      wCb.value = wt.relative;
-      wCb.checked = true;
-      wLbl.append(wCb, el('span', '', '写'));
-
-      const cLbl = el('label', 'check-inline');
-      const cCb = el('input');
-      cCb.type = 'checkbox';
-      cCb.dataset.role = 'commit';
-      cCb.value = wt.relative;
-      cCb.checked = false;
-      cLbl.append(cCb, el('span', '', '提交'));
-
-      wCb.addEventListener('change', () => {
-        if (!wCb.checked) { cCb.checked = false; cCb.disabled = true; }
-        else { cCb.disabled = false; }
-      });
-      cCb.addEventListener('change', () => { if (cCb.checked) wCb.checked = true; });
-      right.append(wLbl, cLbl);
+      const head = el('div', 'insp-section-label');
+      head.append(el('span', '', '已加入共享区'), el('span', '', String(sharedWts.length)));
+      items.push(head);
     }
+    for (const wt of sharedWts) {
+      const row = el('div', 'insp-row');
+      row.dataset.syncKind = 'replace';
+      row.dataset.worktree = wt.relative;
+      const top = el('div', 'insp-row-top');
+      const left = el('div', 'insp-row-left');
+      left.append(
+        el('span', wt.shared_status === 'drifted' ? 'dot dot-warn' : 'dot dot-ok'),
+        el('strong', '', wt.label),
+      );
+      if (wt.shared_status === 'drifted') {
+        left.append(el('span', 'status-txt-warn', '漂移'));
+      }
 
-    top.append(left, right);
-    row.append(top);
-    return row;
-  }));
+      const right = el('div', 'insp-row-right');
+      if (wt.drift_inline) {
+        const diffBtn = el('button', 'btn-link', '对比');
+        diffBtn.type = 'button';
+        diffBtn.addEventListener('click', () => {
+          openInlineDiff(`漂移对比：基准 (${canonicalLabel}) → ${wt.label}`, wt.drift_inline, { isAgents: true });
+        });
+        right.append(diffBtn);
+      }
+
+      if (isSharedMode) {
+        const wLbl = el('label', 'check-inline');
+        const wCb = el('input');
+        wCb.type = 'checkbox';
+        wCb.dataset.role = 'write';
+        wCb.dataset.kind = 'replace';
+        wCb.value = wt.relative;
+        wCb.checked = true;
+        wLbl.append(wCb, el('span', '', '写'));
+
+        const cLbl = el('label', 'check-inline');
+        const cCb = el('input');
+        cCb.type = 'checkbox';
+        cCb.dataset.role = 'commit';
+        cCb.value = wt.relative;
+        cCb.checked = false;
+        cLbl.append(cCb, el('span', '', '提交'));
+
+        wCb.addEventListener('change', () => {
+          if (!wCb.checked) { cCb.checked = false; cCb.disabled = true; }
+          else { cCb.disabled = false; }
+        });
+        cCb.addEventListener('change', () => { if (cCb.checked) wCb.checked = true; });
+        right.append(wLbl, cLbl);
+      }
+
+      top.append(left, right);
+      row.append(top);
+      items.push(row);
+    }
+  }
+
+  if (isCreateMode) {
+    const head = el('div', 'insp-section-label');
+    head.append(el('span', '', '选择要写入共享区的工作区'), el('span', '', String(allWts.length)));
+    items.push(head);
+    for (const wt of allWts) {
+      items.push(buildSyncInsertRow(wt));
+    }
+  } else if (isSharedMode && unsharedWts.length) {
+    const head = el('div', 'insp-section-label');
+    head.append(el('span', '', '未加入共享区 · 勾选后插入'), el('span', '', String(unsharedWts.length)));
+    items.push(head);
+    for (const wt of unsharedWts) {
+      items.push(buildSyncInsertRow(wt));
+    }
+  }
+
+  matrix.replaceChildren(...items);
 }
 
 function readInspMatrix(container) {
@@ -372,9 +551,36 @@ export async function loadDocsStudio() {
     if (reqSeq !== docLoadSeq || session.viewKind !== 'team' || session.selectedTeamId !== reqTeamId) return;
     agentsOverview = overview;
     const sg = overview.shared_group || {};
-    if (activeDocKey === 'agents' && activeAgentsMode === 'shared' && !sg.count) {
+    if (activeDocKey === 'agents' && activeAgentsMode === 'create_shared' && sg.count > 0) {
+      activeAgentsMode = 'shared';
+    } else if (activeDocKey === 'agents' && activeAgentsMode === 'shared' && !sg.count) {
       activeAgentsMode = 'worktree';
       activeDocWorktree = overview.worktrees?.[0]?.relative || '';
+    }
+
+    const ta = byId('doc-textarea');
+    byId('doc-note').value = '';
+    byId('selection-actions').hidden = true;
+    closeInlineDiff();
+
+    if (activeDocKey === 'agents' && activeAgentsMode === 'create_shared') {
+      currentDocData = null;
+      renderLeftRail(currentTeam() || team);
+      byId('doc-external-banner').hidden = true;
+      byId('doc-drift-banner').hidden = true;
+      byId('doc-reset-btn').hidden = true;
+      byId('doc-single-commit-wrap').hidden = true;
+      byId('doc-editor-title').textContent = '创建 AGENTS.md 共享区';
+      byId('doc-editor-sub').textContent = '编写共享规范正文，并在右侧勾选目标工作区与插入位置';
+      byId('doc-path-hint').textContent = '自动包裹 SHARED 标记';
+      byId('doc-path-hint').title = '保存时自动包裹 <!-- SHARED-START --> 与 <!-- SHARED-END -->';
+      ta.placeholder = '输入主项目共享规范正文（无需手写 <!-- SHARED-START --> 标记）';
+      byId('doc-save-btn').textContent = '创建并同步';
+      renderSyncInspector();
+      renderAppendInspector('all');
+      renderDocRevisions([]);
+      switchInspector('sync');
+      return;
     }
 
     const fetchTarget = activeDocKey === 'agents'
@@ -390,11 +596,7 @@ export async function loadDocsStudio() {
     if (reqSeq !== docLoadSeq || session.viewKind !== 'team' || session.selectedTeamId !== reqTeamId) return;
     currentDocData = data;
     renderLeftRail(currentTeam() || team);
-
-    const ta = byId('doc-textarea');
-    byId('doc-note').value = '';
-    byId('selection-actions').hidden = true;
-    closeInlineDiff();
+    ta.placeholder = '';
 
     const showExternalBanner = Boolean(data.external_changed && !(activeDocKey === 'agents' && activeAgentsMode === 'shared'));
     byId('doc-external-banner').hidden = !showExternalBanner;
@@ -406,10 +608,12 @@ export async function loadDocsStudio() {
       byId('doc-toggle-ext-diff').hidden = !ed;
     }
 
+    const canonicalLabel = sg.canonical_label || sg.canonical_worktree || '-';
     if (activeDocKey === 'agents' && activeAgentsMode === 'shared') {
       byId('doc-editor-title').textContent = '主项目共享规范';
-      byId('doc-editor-sub').textContent = `共享组 ${sg.count} 棵 · 基准 ${sg.canonical_worktree || '-'}`;
-      byId('doc-path-hint').textContent = `同步到 ${sg.count} 棵共享组工作树`;
+      byId('doc-editor-sub').textContent = `共享组 ${sg.count} 棵 · 基准 ${canonicalLabel}`;
+      byId('doc-path-hint').textContent = '同步到已勾选工作区';
+      byId('doc-path-hint').title = '同步更新已加入共享区并按需纳入未加入工作区';
       ta.value = sg.canonical_shared || '';
       byId('doc-reset-btn').hidden = true;
       byId('doc-drift-banner').hidden = true;
@@ -433,7 +637,7 @@ export async function loadDocsStudio() {
       byId('doc-drift-banner').hidden = !hasDrift;
       if (hasDrift) {
         const di = wtInfo.drift_inline;
-        byId('doc-drift-text').textContent = `共享规范与基准（${sg.canonical_worktree}）有漂移（+${di.added} / -${di.removed} 行）`;
+        byId('doc-drift-text').textContent = `共享规范与基准（${canonicalLabel}）有漂移（+${di.added} / -${di.removed} 行）`;
       }
       byId('doc-single-commit-wrap').hidden = false;
       byId('doc-single-commit').checked = false;
@@ -660,11 +864,50 @@ async function doRollback(revId) {
   }
 }
 
+function readSyncTargets() {
+  const matrix = byId('sync-wt-matrix');
+  const replaceTargets = [];
+  const insertTargets = [];
+  const commitWorktrees = [];
+  for (const row of matrix.querySelectorAll('.insp-row')) {
+    const w = row.querySelector('input[data-role="write"]');
+    const c = row.querySelector('input[data-role="commit"]');
+    if (!w || !w.checked) continue;
+    const wtRel = w.value;
+    if (w.dataset.kind === 'insert') {
+      const posSel = row.querySelector('select[data-role="insert-pos"]');
+      const secSel = row.querySelector('select[data-role="insert-section"]');
+      const position = posSel ? posSel.value : 'end';
+      const sectionHeading = (position === 'before_section' || position === 'after_section') && secSel
+        ? secSel.value
+        : '';
+      insertTargets.push({
+        worktree: wtRel,
+        position,
+        section_heading: sectionHeading,
+      });
+    } else {
+      replaceTargets.push(wtRel);
+    }
+    if (c && c.checked && !c.disabled) {
+      commitWorktrees.push(wtRel);
+    }
+  }
+  return { replaceTargets, insertTargets, commitWorktrees };
+}
+
 async function saveSharedFromStudio(triggerBtn) {
   const team = currentTeam();
   if (!team) return;
-  const sel = readInspMatrix(byId('sync-wt-matrix'));
-  if (!sel.write.length) {
+  const isCreateMode = activeAgentsMode === 'create_shared';
+  const content = byId('doc-textarea').value;
+  if (!content.trim()) {
+    byId('doc-error').textContent = '请输入共享规范正文';
+    byId('doc-textarea').focus();
+    return;
+  }
+  const { replaceTargets, insertTargets, commitWorktrees } = readSyncTargets();
+  if (!replaceTargets.length && !insertTargets.length) {
     byId('sync-error').textContent = '请至少勾选一棵目标工作树';
     switchInspector('sync');
     return;
@@ -676,16 +919,32 @@ async function saveSharedFromStudio(triggerBtn) {
     const res = await api('/control/doc', {
       team_id: team.id,
       action: 'save_shared',
-      content: byId('doc-textarea').value,
-      target_worktrees: sel.write,
-      commit_worktrees: sel.commit,
+      content,
+      target_worktrees: replaceTargets,
+      insert_targets: insertTargets,
+      commit_worktrees: commitWorktrees,
       note: byId('doc-note').value.trim(),
     });
+    if (isCreateMode) {
+      activeAgentsMode = 'shared';
+    }
     await refreshFn();
     await loadDocsStudio();
-    flashButtonDone(triggerBtn, '✓ 已同步');
+    flashButtonDone(triggerBtn, isCreateMode ? '✓ 已创建' : '✓ 已同步');
     const cs = formatCommitSummary(res.commits);
-    toast(cs ? `已同步 ${res.synced.length} 棵（${cs}）` : `已同步 ${res.synced.length} 棵共享规范`);
+    const insertedCount = (res.inserted || []).length;
+    const replacedCount = (res.synced || []).length - insertedCount;
+    let summary;
+    if (isCreateMode) {
+      summary = `已创建并写入 ${insertedCount} 棵共享规范`;
+    } else if (insertedCount > 0 && replacedCount > 0) {
+      summary = `已同步 ${replacedCount} 棵，新纳入 ${insertedCount} 棵共享规范`;
+    } else if (insertedCount > 0) {
+      summary = `已新纳入 ${insertedCount} 棵共享规范`;
+    } else {
+      summary = `已同步 ${replacedCount} 棵共享规范`;
+    }
+    toast(cs ? `${summary}（${cs}）` : summary);
   } catch (err) {
     handleError(err, byId('doc-error'));
   } finally {
@@ -732,9 +991,10 @@ export function initDocsStudioEvents({ refresh }) {
 
   byId('doc-toggle-drift-diff').addEventListener('click', () => {
     const sg = agentsOverview?.shared_group || {};
+    const canonicalLabel = sg.canonical_label || sg.canonical_worktree || '-';
     const wtInfo = (agentsOverview?.worktrees || []).find(w => w.relative === activeDocWorktree);
     if (wtInfo?.drift_inline) {
-      openInlineDiff(`漂移对比：基准 (${sg.canonical_worktree}) → ${wtInfo.label}`, wtInfo.drift_inline, { isAgents: true });
+      openInlineDiff(`漂移对比：基准 (${canonicalLabel}) → ${wtInfo.label}`, wtInfo.drift_inline, { isAgents: true });
     }
   });
 
@@ -762,7 +1022,7 @@ export function initDocsStudioEvents({ refresh }) {
     const team = currentTeam();
     if (!team) return;
     const btn = event.currentTarget;
-    if (activeDocKey === 'agents' && activeAgentsMode === 'shared') {
+    if (activeDocKey === 'agents' && (activeAgentsMode === 'shared' || activeAgentsMode === 'create_shared')) {
       await saveSharedFromStudio(btn);
       return;
     }
@@ -800,9 +1060,14 @@ export function initDocsStudioEvents({ refresh }) {
   });
 
   byId('sync-jump-shared').addEventListener('click', () => {
-    activeDocKey = 'agents';
-    activeAgentsMode = 'shared';
-    loadDocsStudio();
+    const sg = agentsOverview?.shared_group || {};
+    if (sg.count > 0) {
+      activeDocKey = 'agents';
+      activeAgentsMode = 'shared';
+      loadDocsStudio();
+    } else {
+      enterCreateSharedMode();
+    }
   });
 
   byId('mobile-toggle-rail').addEventListener('click', event => {
@@ -818,18 +1083,25 @@ export function initDocsStudioEvents({ refresh }) {
   });
 
   byId('sync-write-all').addEventListener('click', () => {
+    const isCreateMode = activeAgentsMode === 'create_shared';
     for (const row of byId('sync-wt-matrix').querySelectorAll('.insp-row')) {
       const w = row.querySelector('input[data-role="write"]');
-      const c = row.querySelector('input[data-role="commit"]');
-      if (w) w.checked = true;
-      if (c) c.disabled = false;
+      if (!w) continue;
+      if (!isCreateMode && w.dataset.kind !== 'replace') continue;
+      if (!w.checked) {
+        w.checked = true;
+        w.dispatchEvent(new Event('change'));
+      }
     }
   });
   byId('sync-commit-all').addEventListener('click', () => {
     for (const row of byId('sync-wt-matrix').querySelectorAll('.insp-row')) {
       const w = row.querySelector('input[data-role="write"]');
       const c = row.querySelector('input[data-role="commit"]');
-      if (w && w.checked && c) { c.disabled = false; c.checked = true; }
+      if (w && w.checked && c && c.dataset.untracked !== '1') {
+        c.disabled = false;
+        c.checked = true;
+      }
     }
   });
   byId('sync-commit-none').addEventListener('click', () => {

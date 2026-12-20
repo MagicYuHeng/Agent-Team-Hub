@@ -265,10 +265,10 @@ def _extract_clause_units(text):
 
 
 def _classify_worktree(wt, text):
-    if wt['is_root']:
-        return 'root'
     if text and _extract_shared(text):
         return 'shared'
+    if wt['is_root']:
+        return 'root'
     return 'standalone'
 
 
@@ -344,19 +344,72 @@ def sha256_text(text):
     return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
 
 
-def _extract_shared(text):
-    lines = text.splitlines()
-    start = end = -1
+def _inspect_shared_markers(text):
+    """Validate <!-- SHARED-START --> / <!-- SHARED-END --> marker structure strictly.
+
+    Returns a dict with:
+      - state: 'none' | 'valid' | 'invalid'
+      - start: start line index (-1 if not valid)
+      - end: end line index (-1 if not valid)
+      - body: extracted shared body ('' if not valid)
+      - reason: human-readable diagnostic when state == 'invalid'
+    """
+    norm = (text or '').replace('\r\n', '\n')
+    lines = norm.splitlines()
+    starts = []
+    ends = []
     for i, line in enumerate(lines):
+        has_start = SHARED_START in line
+        has_end = SHARED_END in line
+        if not has_start and not has_end:
+            continue
         stripped = line.strip()
-        if stripped == SHARED_START and start == -1:
-            start = i
-        elif stripped == SHARED_END and start != -1:
-            end = i
-            break
-    if start == -1 or end == -1:
+        if stripped == SHARED_START:
+            starts.append(i)
+        elif stripped == SHARED_END:
+            ends.append(i)
+        else:
+            return {
+                'state': 'invalid', 'start': -1, 'end': -1, 'body': '',
+                'reason': f'第 {i + 1} 行共享标记未单独占行',
+            }
+    if not starts and not ends:
+        return {'state': 'none', 'start': -1, 'end': -1, 'body': '', 'reason': ''}
+    if len(starts) == 1 and len(ends) == 1:
+        s_idx, e_idx = starts[0], ends[0]
+        if s_idx < e_idx:
+            return {
+                'state': 'valid',
+                'start': s_idx,
+                'end': e_idx,
+                'body': '\n'.join(lines[s_idx + 1:e_idx]).strip(),
+                'reason': '',
+            }
+        return {
+            'state': 'invalid', 'start': -1, 'end': -1, 'body': '',
+            'reason': '<!-- SHARED-END --> 位于 <!-- SHARED-START --> 之前',
+        }
+    if len(starts) == 1 and not ends:
+        return {
+            'state': 'invalid', 'start': -1, 'end': -1, 'body': '',
+            'reason': '存在未闭合的 <!-- SHARED-START --> 标记',
+        }
+    if len(ends) == 1 and not starts:
+        return {
+            'state': 'invalid', 'start': -1, 'end': -1, 'body': '',
+            'reason': '存在孤立的 <!-- SHARED-END --> 标记',
+        }
+    return {
+        'state': 'invalid', 'start': -1, 'end': -1, 'body': '',
+        'reason': f'存在重复或嵌套的共享标记（START={len(starts)}, END={len(ends)}）',
+    }
+
+
+def _extract_shared(text):
+    info = _inspect_shared_markers(text)
+    if info['state'] != 'valid':
         return None
-    return start, end, '\n'.join(lines[start + 1:end]).strip()
+    return info['start'], info['end'], info['body']
 
 
 def _replace_shared(target_text, new_shared_body):
@@ -366,6 +419,75 @@ def _replace_shared(target_text, new_shared_body):
     start, end, _ = found
     lines = target_text.splitlines()
     rebuilt = lines[:start] + [SHARED_START, new_shared_body.strip(), SHARED_END] + lines[end + 1:]
+    return '\n'.join(rebuilt).rstrip() + '\n'
+
+
+def _insert_shared_block(existing_text, shared_body, position='end', section_heading=''):
+    pos = (position or 'end').strip()
+    if pos not in ('start', 'end', 'before_section', 'after_section'):
+        raise ValueError('不支持的共享区插入位置。')
+    clean_body = (shared_body or '').replace('\r\n', '\n').strip()
+    if not clean_body:
+        raise ValueError('共享块正文不能为空。')
+    if SHARED_START in clean_body or SHARED_END in clean_body:
+        raise ValueError('共享规范正文无需包含 <!-- SHARED-START --> 或 <!-- SHARED-END --> 标记，保存时会自动包裹。')
+    marker_info = _inspect_shared_markers(existing_text or '')
+    if marker_info['state'] != 'none':
+        raise ValueError('目标文件已包含或存在异常的共享规范标记，无法插入。')
+
+    block_lines = [SHARED_START] + clean_body.split('\n') + [SHARED_END]
+    norm = (existing_text or '').replace('\r\n', '\n')
+    if not norm.strip():
+        if pos in ('before_section', 'after_section'):
+            return None
+        return '\n'.join(block_lines) + '\n'
+
+    lines = norm.split('\n')
+    while lines and not lines[-1].strip():
+        lines.pop()
+
+    if pos == 'start':
+        first_non_empty = 0
+        while first_non_empty < len(lines) and not lines[first_non_empty].strip():
+            first_non_empty += 1
+        before = []
+        after = lines[first_non_empty:]
+    elif pos == 'end':
+        before = lines
+        after = []
+    else:
+        heading = (section_heading or '').strip()
+        if not heading:
+            return None
+        target_h = f'## {heading}'
+        h_idx = next((i for i, l in enumerate(lines) if l.strip() == target_h), -1)
+        if h_idx == -1:
+            return None
+        if pos == 'before_section':
+            insert_at = h_idx
+        else:
+            end_idx = len(lines)
+            for j in range(h_idx + 1, len(lines)):
+                s = lines[j].strip()
+                if s.startswith('## ') or s.startswith('# '):
+                    end_idx = j
+                    break
+            insert_at = end_idx
+        before = lines[:insert_at]
+        after = lines[insert_at:]
+        while before and not before[-1].strip():
+            before.pop()
+        while after and not after[0].strip():
+            after.pop(0)
+
+    rebuilt = []
+    if before:
+        rebuilt.extend(before)
+        rebuilt.append('')
+    rebuilt.extend(block_lines)
+    if after:
+        rebuilt.append('')
+        rebuilt.extend(after)
     return '\n'.join(rebuilt).rstrip() + '\n'
 
 

@@ -73,6 +73,7 @@ export function renderGlobalAccessPanel(team) {
   const items = [
     ['Antigravity 插件', Boolean(ga.antigravity_plugin), false],
     ['Claude 全局 MCP', Boolean(ga.claude_mcp), Boolean(ga.claude_mcp && ga.claude_mcp_preferred === false)],
+    ['Claude 同轮引导钩子', Boolean(ga.claude_steer_hook), false],
     ['Codex 全局 MCP', Boolean(ga.codex_mcp), Boolean(ga.codex_mcp && ga.codex_mcp_preferred === false)],
     ['Codex 验票钩子', Boolean(ga.codex_ticket_hook), false],
     ['Codex 同轮引导钩子', Boolean(ga.codex_steer_hook), false],
@@ -83,7 +84,9 @@ export function renderGlobalAccessPanel(team) {
     chip.append(el('span', ok ? 'dot dot-ok' : 'dot dot-warn'), el('span', '', `${label} · ${stateText}`));
     return chip;
   }));
-  const anyConfigured = Boolean(ga.any_configured || ga.claude_mcp || ga.codex_mcp || ga.codex_ticket_hook || ga.codex_steer_hook);
+  const anyConfigured = Boolean(
+    ga.any_configured || ga.claude_mcp || ga.claude_steer_hook || ga.codex_mcp || ga.codex_ticket_hook || ga.codex_steer_hook
+  );
   byId('install-global-access').textContent = ga.ready ? '重新同步全局接入' : '配置全局接入';
   byId('remove-global-access').hidden = !anyConfigured;
 }

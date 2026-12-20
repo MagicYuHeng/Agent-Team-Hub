@@ -241,9 +241,73 @@ class Messages:
             delivery = self.next_in_connection(db, team_id, member, modes=modes)
             if not delivery:
                 return None
-            db.execute("UPDATE team_messages SET delivered='submitting' WHERE id=? AND delivered IS NULL",
-                       (delivery['id'],))
+            cur = db.execute("UPDATE team_messages SET delivered='submitting' WHERE id=? AND delivered IS NULL",
+                             (delivery['id'],))
+            if cur.rowcount != 1:
+                return None
             return delivery
+
+    def claim_desktop_pipe(self, team_id, member, message_id=None):
+        """Atomically reserve the next pending message as 'submitting' for Claude Desktop named-pipe delivery."""
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            delivery = self.next_in_connection(db, team_id, member)
+            if not delivery:
+                return None
+            if message_id is not None and delivery['id'] != message_id:
+                return None
+            cur = db.execute("UPDATE team_messages SET delivered='submitting' WHERE id=? AND delivered IS NULL",
+                             (delivery['id'],))
+            if cur.rowcount != 1:
+                return None
+            return delivery
+
+    def finish_desktop_pipe(self, team_id, member, message_id, revision, outcome):
+        """Finalize or release a reserved Claude Desktop named-pipe delivery safely."""
+        if outcome not in ('accepted', 'delivered', 'unconfirmed', 'failed'):
+            raise ValueError('Invalid desktop pipe finalization outcome.')
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(
+                'SELECT delivered FROM team_messages WHERE id=? AND team_id=? AND recipient=?',
+                (message_id, team_id, member),
+            ).fetchone()
+            if not row:
+                return None
+            current = row['delivered']
+            if outcome in ('accepted', 'delivered', 'unconfirmed'):
+                if self.received_in_connection(db, team_id, member, message_id, revision, outcome):
+                    return outcome
+                return current
+            if current == 'cancel_requested':
+                db.execute("UPDATE team_messages SET delivered='canceled' WHERE id=? AND delivered='cancel_requested'",
+                           (message_id,))
+                return 'canceled'
+            if current == 'submitting':
+                db.execute("UPDATE team_messages SET delivered=NULL WHERE id=? AND delivered='submitting'",
+                           (message_id,))
+                return 'queued'
+            return current
+
+    def settle_unconfirmed_desktop_claim(self, team_id, member, message_id):
+        """Settle an expired or disconnected desktop pipe claim truthfully as unconfirmed."""
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            cur = db.execute(
+                """UPDATE team_messages SET delivered='unconfirmed'
+                   WHERE id=? AND team_id=? AND recipient=?
+                   AND delivered IN ('submitting','cancel_requested')""",
+                (message_id, team_id, member),
+            )
+            return cur.rowcount == 1
+
+    def message_delivery_state(self, team_id, member, message_id):
+        with self.store.connect() as db:
+            row = db.execute(
+                'SELECT delivered FROM team_messages WHERE id=? AND team_id=? AND recipient=?',
+                (message_id, team_id, member),
+            ).fetchone()
+            return row['delivered'] if row else None
 
     def finalize_codex_hook(self, team_id, member, message_id, revision, state='accepted'):
         """Finalize a Hook inbox handoff after HTTP response transmission."""

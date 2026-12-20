@@ -1131,5 +1131,601 @@ class ClientsAndHooksTest(HubTestCase):
             ], age_seconds=200.0)
             self.assertEqual(dm.claude_session_state(session_file), 'idle')
 
+    def test_claude_http_hook_mid_turn_delivery_mutex_and_queue_mode(self):
+        import time as _time
+        import probes.desktop_member as dm
+
+        port = self.server.server_port
+        team, ws = self.team('Claude-Http-Hook-Mutex')
+        seat = self.member(team, '开发队员', 'claude')
+        sender = self.member(team, '审阅员', 'antigravity')
+        ag_code = self.api('/control/antigravity', {'team_id': team, 'member': sender})['code']
+        ag_route = self.api('/antigravity/bind', {'instance': str(uuid.uuid4()), 'code': ag_code})['route']
+        bind_code = self.api('/control/rebind', {'member': seat})['code']
+        self.api('/control/project', {'team_id': team, 'action': 'install'})
+
+        # Verify project .claude/settings.local.json contains both command hooks and HTTP hooks.
+        cl_settings = json.loads((ws / '.claude' / 'settings.local.json').read_text(encoding='utf-8'))
+        cl_hooks = cl_settings['hooks']
+        self.assertIn('SessionStart', cl_hooks)
+        self.assertIn('UserPromptSubmit', cl_hooks)
+        self.assertEqual(cl_hooks['PostToolUse'][0]['hooks'][0]['type'], 'http')
+        self.assertEqual(cl_hooks['PostToolUse'][0]['hooks'][0]['url'], f'http://127.0.0.1:{port}/hook/claude/{team}')
+        self.assertEqual(cl_hooks['Stop'][0]['hooks'][0]['url'], f'http://127.0.0.1:{port}/hook/claude/{team}')
+        self.assertEqual(cl_hooks['PostToolUse'][0]['hooks'][0]['allowedEnvVars'], ['TEAM_HUB_TOKEN'])
+
+        claude_home = self.root / 'claude-http-hook-home'
+        proj_dir = claude_home / 'projects' / 'hook-proj'
+        proj_dir.mkdir(parents=True)
+        session_id = str(uuid.uuid4())
+        session_file = proj_dir / f'{session_id}.jsonl'
+        session_file.write_text(
+            json.dumps({'type': 'user', 'isSidechain': False, 'message': {'role': 'user', 'content': 'go'}}) + '\n',
+            encoding='utf-8',
+        )
+        ts_busy = _time.time() - 1.0
+        os.utime(session_file, (ts_busy, ts_busy))
+
+        written = []
+        env = {
+            'TEAM_HUB_TOKEN': TOKEN,
+            'CLAUDE_CONFIG_DIR': str(claude_home),
+            'CLAUDE_CODE_SESSION_ID': session_id,
+            'CLAUDE_CODE_MESSAGING_SOCKET': r'\\.\pipe\claude-http-hook-test',
+            'CLAUDE_CODE_MESSAGING_TOKEN': 'pipe-secret',
+        }
+        with patch.dict(os.environ, env), patch.object(dm, 'write_inbox', side_effect=lambda *a: written.append(a)):
+            member = dm.DesktopMember(port)
+            member.runner_started = True
+            self.assertTrue(member.bind(seat, bind_code)['bound'])
+
+            # Missing/invalid bearer token rejected with 401.
+            bad_req = Request(
+                f'http://127.0.0.1:{port}/hook/claude/{team}',
+                data=b'{}',
+                headers={'Content-Type': 'application/json', 'Authorization': 'Bearer wrong'},
+                method='POST',
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(bad_req, timeout=4)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # 1. Enqueue auto message while session is busy -> pipe defers, PostToolUse (>128 KiB payload) delivers!
+            self.api('/antigravity/send', {
+                'route': ag_route, 'to': '开发队员', 'text': 'MID-TURN-POST-01',
+                'mode': 'auto', 'request_id': str(uuid.uuid4()),
+            }, 202)
+            member.sync()
+            self.assertEqual(written, [])
+
+            res_post = self.api(f'/hook/claude/{team}', {
+                'hook_event_name': 'PostToolUse',
+                'session_id': session_id,
+                'cwd': str(ws),
+                'tool_name': 'Read',
+                'tool_response': 'x' * (150 * 1024),
+            })
+            self.assertEqual(res_post['hookSpecificOutput']['hookEventName'], 'PostToolUse')
+            self.assertIn('MID-TURN-POST-01', res_post['hookSpecificOutput']['additionalContext'])
+
+            # Subsequent pipe poll sees nothing left to deliver (mutex guaranteed).
+            member.sync()
+            self.assertEqual(written, [])
+            with self.store.connect() as db:
+                row = db.execute('SELECT delivered FROM team_messages WHERE recipient=?', (seat,)).fetchone()
+                self.assertEqual(row[0], 'accepted')
+
+            # 2. Enqueue steer message -> Stop (stop_hook_active=True) skips; Stop (False) delivers decision=block.
+            self.api('/antigravity/send', {
+                'route': ag_route, 'to': '开发队员', 'text': 'STOP-CATCHALL-02',
+                'mode': 'steer', 'request_id': str(uuid.uuid4()),
+            }, 202)
+            self.assertEqual(self.api(f'/hook/claude/{team}', {
+                'hook_event_name': 'Stop',
+                'session_id': session_id,
+                'cwd': str(ws),
+                'stop_hook_active': True,
+            }), {})
+            res_stop = self.api(f'/hook/claude/{team}', {
+                'hook_event_name': 'Stop',
+                'session_id': session_id,
+                'cwd': str(ws),
+                'stop_hook_active': False,
+            })
+            self.assertEqual(res_stop['decision'], 'block')
+            self.assertIn('STOP-CATCHALL-02', res_stop['reason'])
+
+            # 3. mode='queue' is ignored by BOTH PostToolUse and Stop, and delivered later via idle named pipe.
+            self.api('/antigravity/send', {
+                'route': ag_route, 'to': '开发队员', 'text': 'QUEUE-ONLY-03',
+                'mode': 'queue', 'request_id': str(uuid.uuid4()),
+            }, 202)
+            self.assertEqual(self.api(f'/hook/claude/{team}', {
+                'hook_event_name': 'PostToolUse', 'session_id': session_id, 'cwd': str(ws),
+            }), {})
+            self.assertEqual(self.api(f'/hook/claude/{team}', {
+                'hook_event_name': 'Stop', 'session_id': session_id, 'cwd': str(ws), 'stop_hook_active': False,
+            }), {})
+
+            session_file.write_text(
+                json.dumps({'type': 'assistant', 'isSidechain': False, 'message': {'role': 'assistant', 'stop_reason': 'end_turn'}}) + '\n',
+                encoding='utf-8',
+            )
+            ts_idle = _time.time() - 2.0
+            os.utime(session_file, (ts_idle, ts_idle))
+            member.sync()
+            self.assertEqual(len(written), 1)
+            self.assertIn('QUEUE-ONLY-03', written[0][3])
+
+    def test_claude_http_hook_global_and_project_dedupe_and_isolation(self):
+        from server.global_access import configure_global_access, global_access_status
+
+        port = self.server.server_port
+        tid_a, ws_a = self.team('Claude-Iso-A')
+        tid_b, _ = self.team('Claude-Iso-B')
+        self.api('/control/project', {'team_id': tid_a, 'action': 'install'})
+        m_b = self.member(tid_b, 'cl-b', 'claude')
+        m_sender = self.member(tid_b, 'ag-b', 'antigravity')
+        sess_b = str(uuid.uuid4())
+        with self.store.connect() as db:
+            db.execute('UPDATE member_controls SET claude_session_id=? WHERE name=?', (sess_b, m_b))
+        self.store.messages.send(tid_b, m_sender, 'cl-b', 'SECRET-CLAUDE-B', None)
+
+        # 1. Cross-team project hook call must return {} and NOT consume Team B's message.
+        self.assertEqual(self.api(f'/hook/claude/{tid_a}', {
+            'hook_event_name': 'PostToolUse', 'session_id': sess_b, 'cwd': str(ws_a),
+        }), {})
+        self.assertIsNotNone(self.store.messages.next(tid_b, m_b))
+
+        # 2. Global hook preserves unrelated ~/.claude/settings.json keys & third-party hooks, and supports byte passthrough.
+        fake_home = self.root / 'claude-global-home'
+        cs_path = fake_home / '.claude' / 'settings.json'
+        cs_path.parent.mkdir(parents=True)
+        cs_path.write_text(json.dumps({
+            'effortLevel': 'high',
+            'hooks': {
+                'PostToolUse': [{'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': 'echo keep-me'}]}]
+            },
+        }), encoding='utf-8')
+        configure_global_access('install', port, home_dir=fake_home)
+        st = global_access_status(port, home_dir=fake_home)
+        self.assertTrue(st['claude_steer_hook'])
+        installed_raw = cs_path.read_bytes()
+        installed_data = json.loads(installed_raw.decode('utf-8'))
+        self.assertEqual(installed_data['effortLevel'], 'high')
+        self.assertEqual(installed_data['hooks']['PostToolUse'][0]['hooks'][0]['command'], 'echo keep-me')
+        self.assertEqual(installed_data['hooks']['PostToolUse'][1]['hooks'][0]['url'], f'http://127.0.0.1:{port}/hook/claude/global')
+
+        # Second install passes bytes through verbatim.
+        cs_custom_raw = installed_raw.replace(b'\n', b'\r\n')
+        cs_path.write_bytes(cs_custom_raw)
+        configure_global_access('install', port, home_dir=fake_home)
+        self.assertEqual(cs_path.read_bytes(), cs_custom_raw)
+
+        # 3. Unbound UUID must NOT record claude_global observation; Stop with stop_hook_active=True must NOT record either.
+        unbound_sid = str(uuid.uuid4())
+        self.assertEqual(self.api('/hook/claude/global', {
+            'hook_event_name': 'PostToolUse', 'session_id': unbound_sid,
+        }), {})
+        self.assertEqual(self.api('/hook/claude/global', {
+            'hook_event_name': 'Stop', 'session_id': sess_b, 'stop_hook_active': True,
+        }), {})
+        with self.store.connect() as db:
+            obs_none = db.execute(
+                "SELECT product, event FROM project_hook_events WHERE team_id=0 AND product LIKE 'claude_global%'",
+            ).fetchall()
+            self.assertEqual(obs_none, [])
+
+        # 4. Bound global hook delivers Team B's message and records per-event claude_global:PostToolUse observation.
+        res_global = self.api('/hook/claude/global', {
+            'hook_event_name': 'PostToolUse', 'session_id': sess_b, 'tool_use_id': 'tu-global-1',
+        })
+        self.assertIn('SECRET-CLAUDE-B', res_global['hookSpecificOutput']['additionalContext'])
+        with self.store.connect() as db:
+            obs = db.execute(
+                "SELECT event FROM project_hook_events WHERE team_id=0 AND product='claude_global:PostToolUse'",
+            ).fetchone()
+            self.assertIsNotNone(obs)
+            self.assertTrue(obs[0].endswith(':PostToolUse'))
+
+        # 5. Project sync preserves project Claude HTTP hooks as fallback (never deleting fallback on global observation).
+        with patch('workspace.global_access_status', return_value={'claude_steer_hook': True}):
+            self.store.projects.change(tid_a, 'sync', port)
+        proj_hooks = json.loads((ws_a / '.claude' / 'settings.local.json').read_text(encoding='utf-8'))['hooks']
+        self.assertIn('SessionStart', proj_hooks)
+        self.assertIn('UserPromptSubmit', proj_hooks)
+        self.assertIn('PostToolUse', proj_hooks)
+        self.assertIn('Stop', proj_hooks)
+
+        # 6. Global remove cleans only Hub HTTP hooks, keeping effortLevel & third-party hook untouched.
+        configure_global_access('remove', port, home_dir=fake_home)
+        self.assertFalse(global_access_status(port, home_dir=fake_home)['claude_steer_hook'])
+        after_rm = json.loads(cs_path.read_text(encoding='utf-8'))
+        self.assertEqual(after_rm['effortLevel'], 'high')
+        self.assertEqual(list(after_rm['hooks'].keys()), ['PostToolUse'])
+        self.assertEqual(after_rm['hooks']['PostToolUse'][0]['hooks'][0]['command'], 'echo keep-me')
+
+    def test_claude_pipe_http_hook_barrier_mutex_release_and_receipt_retry(self):
+        import time as _time
+        import probes.desktop_member as dm
+
+        port = self.server.server_port
+        team, ws = self.team('Claude-Barrier-Mutex')
+        seat = self.member(team, 'cl-mutex', 'claude')
+        sender = self.member(team, 'ag-mutex', 'antigravity')
+        ag_code = self.api('/control/antigravity', {'team_id': team, 'member': sender})['code']
+        ag_route = self.api('/antigravity/bind', {'instance': str(uuid.uuid4()), 'code': ag_code})['route']
+        bind_code = self.api('/control/rebind', {'member': seat})['code']
+        self.api('/control/project', {'team_id': team, 'action': 'install'})
+
+        claude_home = self.root / 'claude-barrier-home'
+        proj_dir = claude_home / 'projects' / 'barrier-proj'
+        proj_dir.mkdir(parents=True)
+        session_id = str(uuid.uuid4())
+        session_file = proj_dir / f'{session_id}.jsonl'
+        session_file.write_text(
+            json.dumps({'type': 'assistant', 'isSidechain': False, 'message': {'role': 'assistant', 'stop_reason': 'end_turn'}}) + '\n',
+            encoding='utf-8',
+        )
+        ts_idle = _time.time() - 5.0
+        os.utime(session_file, (ts_idle, ts_idle))
+
+        env = {
+            'TEAM_HUB_TOKEN': TOKEN,
+            'CLAUDE_CONFIG_DIR': str(claude_home),
+            'CLAUDE_CODE_SESSION_ID': session_id,
+            'CLAUDE_CODE_MESSAGING_SOCKET': r'\\.\pipe\claude-barrier-test',
+            'CLAUDE_CODE_MESSAGING_TOKEN': 'pipe-secret',
+        }
+        written = []
+        with patch.dict(os.environ, env), patch.object(dm, 'write_inbox', side_effect=lambda *a: written.append(a)):
+            member = dm.DesktopMember(port)
+            member.runner_started = True
+            self.assertTrue(member.bind(seat, bind_code)['bound'])
+
+            # 1. Deterministic Barrier interleaving:
+            #    poll captures snapshot -> HTTP Hook claims & delivers -> pipe tries claim & skips write_inbox!
+            msg1 = self.api('/control/message/send', {'team_id': team, 'to': 'cl-mutex', 'text': 'MUTEX-RACE-01', 'mode': 'auto'}, 202)
+            st_poll, poll_body = member.request('poll', ready=True)
+            self.assertEqual(st_poll, 200)
+            self.assertEqual(poll_body['delivery']['id'], msg1['id'])
+
+            poll_captured = threading.Event()
+            hook_done = threading.Event()
+            hook_result = {}
+
+            def run_http_hook():
+                self.assertTrue(poll_captured.wait(timeout=5))
+                hook_result['res'] = self.api(f'/hook/claude/{team}', {
+                    'hook_event_name': 'PostToolUse',
+                    'session_id': session_id,
+                    'cwd': str(ws),
+                    'tool_use_id': 'tu-race-1',
+                })
+                hook_done.set()
+
+            th = threading.Thread(target=run_http_hook)
+            th.start()
+            poll_captured.set()
+            self.assertTrue(hook_done.wait(timeout=5))
+            th.join(5)
+            self.assertIn('MUTEX-RACE-01', hook_result['res']['hookSpecificOutput']['additionalContext'])
+
+            # Stale poll snapshot must NOT write to pipe now that HTTP Hook claimed it.
+            member.receive_peer(poll_body['delivery'])
+            self.assertEqual(written, [])
+
+            # 2. If write_inbox raises OSError after claim, release re-queues the message cleanly.
+            msg2 = self.api('/control/message/send', {'team_id': team, 'to': 'cl-mutex', 'text': 'RELEASE-RETRY-02', 'mode': 'auto'}, 202)
+            with patch.object(dm, 'write_inbox', side_effect=OSError('pipe temporarily busy')):
+                with self.assertRaises(OSError):
+                    member.sync()
+            with self.store.connect() as db:
+                self.assertIsNone(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg2['id'],)).fetchone()[0])
+
+            # 3. Cancel while pipe write is in-flight + write_inbox fails -> settles as 'canceled' instead of re-queuing.
+            def cancel_then_fail(*_args):
+                res_c = self.api('/control/message/cancel', {'team_id': team, 'id': msg2['id']})
+                self.assertEqual(res_c['status'], 'cancel_requested')
+                raise OSError('pipe closed')
+
+            with patch.object(dm, 'write_inbox', side_effect=cancel_then_fail):
+                with self.assertRaises(OSError):
+                    member.sync()
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg2['id'],)).fetchone()[0], 'canceled')
+
+            # 4. Transient network failure on 'received' after successful write_inbox flushes pending_receipt
+            #    on the next sync() BEFORE calling poll, never writing the message twice.
+            msg3 = self.api('/control/message/send', {'team_id': team, 'to': 'cl-mutex', 'text': 'RECEIPT-FLUSH-03', 'mode': 'auto'}, 202)
+            orig_request = member.request
+            fail_once = {'armed': True}
+
+            def flaky_received(path, name=None, **body):
+                if path == 'received' and fail_once['armed']:
+                    fail_once['armed'] = False
+                    raise OSError('transient socket drop')
+                return orig_request(path, name=name, **body)
+
+            with patch.object(member, 'request', side_effect=flaky_received):
+                with self.assertRaises(OSError):
+                    member.sync()
+            self.assertEqual(len(written), 1)
+            self.assertIsNotNone(member.pending_receipt)
+            self.assertEqual(member.pending_receipt['id'], msg3['id'])
+            # Next sync flushes pending_receipt without calling write_inbox again.
+            member.sync()
+            self.assertEqual(len(written), 1)
+            self.assertIsNone(member.pending_receipt)
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg3['id'],)).fetchone()[0], 'accepted')
+
+            # 5. Claim response lost on the wire while client stays online -> next sync retries SAME claim_id
+            #    and recovers the exact reservation without hanging in 'submitting'.
+            msg4 = self.api('/control/message/send', {'team_id': team, 'to': 'cl-mutex', 'text': 'CLAIM-LOST-04', 'mode': 'auto'}, 202)
+            drop_claim_resp = {'armed': True}
+
+            def drop_first_claim_response(path, name=None, **body):
+                res = orig_request(path, name=name, **body)
+                if path == 'claim' and drop_claim_resp['armed']:
+                    drop_claim_resp['armed'] = False
+                    raise OSError('response lost after server committed claim')
+                return res
+
+            with patch.object(member, 'request', side_effect=drop_first_claim_response):
+                with self.assertRaises(OSError):
+                    member.sync()
+            self.assertIsNotNone(member.pending_claim)
+            self.assertEqual(member.pending_claim['id'], msg4['id'])
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg4['id'],)).fetchone()[0], 'submitting')
+            # Next sync retries the same claim_id, writes once, and completes cleanly.
+            member.sync()
+            self.assertIsNone(member.pending_claim)
+            self.assertEqual(len(written), 2)
+            self.assertIn('CLAIM-LOST-04', written[-1][3])
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg4['id'],)).fetchone()[0], 'accepted')
+
+            # 6. write_inbox OSError + release HTTP OSError -> pending_release flushes on next sync and re-queues.
+            msg5 = self.api('/control/message/send', {'team_id': team, 'to': 'cl-mutex', 'text': 'RELEASE-LOST-05', 'mode': 'auto'}, 202)
+            drop_release_once = {'armed': True}
+
+            def drop_first_release(path, name=None, **body):
+                if path == 'release' and drop_release_once['armed']:
+                    drop_release_once['armed'] = False
+                    raise OSError('release request dropped')
+                return orig_request(path, name=name, **body)
+
+            with patch.object(member, 'request', side_effect=drop_first_release), \
+                 patch.object(dm, 'write_inbox', side_effect=OSError('pipe busy')):
+                with self.assertRaises(OSError):
+                    member.sync()
+            self.assertIsNotNone(member.pending_release)
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg5['id'],)).fetchone()[0], 'submitting')
+            # Next sync flushes pending_release -> re-queues message cleanly.
+            member.sync()
+            self.assertIsNone(member.pending_release)
+            with self.store.connect() as db:
+                self.assertIsNone(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg5['id'],)).fetchone()[0])
+            # Subsequent sync delivers msg5 cleanly.
+            member.sync()
+            self.assertEqual(len(written), 3)
+            self.assertIn('RELEASE-LOST-05', written[-1][3])
+
+            # 7. Stale receipt with old claim_id cannot interfere with a new claim_id;
+            #    and Desktop release cannot touch an HTTP Hook 'submitting' reservation!
+            msg6 = self.api('/control/message/send', {'team_id': team, 'to': 'cl-mutex', 'text': 'ISOLATE-CLAIM-06', 'mode': 'auto'}, 202)
+            st_c1, c1_body = member.request('claim', id=msg6['id'], claim_id='claim-old-1')
+            self.assertEqual(st_c1, 200)
+            self.assertIsNotNone(c1_body['delivery'])
+            st_r1, _ = member.request('release', id=msg6['id'], revision=c1_body['delivery']['revision'], claim_id='claim-old-1', outcome='failed')
+            self.assertEqual(st_r1, 200)
+            st_c2, c2_body = member.request('claim', id=msg6['id'], claim_id='claim-new-2')
+            self.assertEqual(st_c2, 200)
+            self.assertIsNotNone(c2_body['delivery'])
+            # Stale receipt carrying claim-old-1 must 409 and leave claim-new-2 intact.
+            st_stale_ack, _ = member.request('received', id=msg6['id'], revision=c2_body['delivery']['revision'], claim_id='claim-old-1')
+            self.assertEqual(st_stale_ack, 409)
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg6['id'],)).fetchone()[0], 'submitting')
+            # Release claim-new-2, then simulate an HTTP Hook holding 'submitting' -> desktop release must 409!
+            st_r2, _ = member.request('release', id=msg6['id'], revision=c2_body['delivery']['revision'], claim_id='claim-new-2', outcome='failed')
+            self.assertEqual(st_r2, 200)
+            hook_claimed = self.store.messages.claim_hook_handoff(team, seat, modes=('auto', 'steer'))
+            self.assertEqual(hook_claimed['id'], msg6['id'])
+            st_cross_rel, _ = member.request('release', id=msg6['id'], revision=hook_claimed['revision'], claim_id='claim-new-2', outcome='failed')
+            self.assertEqual(st_cross_rel, 409)
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg6['id'],)).fetchone()[0], 'submitting')
+            self.store.messages.finalize_codex_hook(team, seat, msg6['id'], hook_claimed['revision'], 'accepted')
+
+            # 8. Claim -> operator cancel (cancel_requested) -> heartbeat expiry -> settles truthfully as 'unconfirmed'
+            #    (never stuck in cancel_requested, never falsely 'canceled'), and archive_check succeeds cleanly.
+            msg7 = self.api('/control/message/send', {'team_id': team, 'to': 'cl-mutex', 'text': 'EXPIRE-UNCONFIRMED-07', 'mode': 'auto'}, 202)
+            st_c7, c7_body = member.request('claim', id=msg7['id'], claim_id='claim-exp-7')
+            self.assertEqual(st_c7, 200)
+            self.assertEqual(c7_body['delivery']['id'], msg7['id'])
+            cancel_res = self.api('/control/message/cancel', {'team_id': team, 'id': msg7['id']})
+            self.assertEqual(cancel_res['status'], 'cancel_requested')
+            with self.server.members_lock:
+                inst, _, cap = self.server.members[seat]
+                self.server.members[seat] = (inst, _time.monotonic() - 120.0, cap)
+            arch_check = self.api('/control/team', {'action': 'archive_check', 'team_id': team})
+            self.assertTrue(arch_check['ok'])
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg7['id'],)).fetchone()[0], 'unconfirmed')
+            self.assertNotIn(seat, self.server.members)
+            self.assertNotIn(seat, self.server.desktop_claims)
+
+            # 9. Transient sqlite3.OperationalError during expire_desktop_claims, /desktop/release, and /desktop/received
+            #    must NOT drop the in-memory reservation before DB succeeds, allowing clean retry once DB recovers.
+            import sqlite3
+            rebind_code = self.api('/control/rebind', {'member': seat})['code']
+            member.name = None
+            self.assertTrue(member.bind(seat, rebind_code)['bound'])
+
+            # 9a. expire_desktop_claims / service_actions transient DB error retains claim and settles on next sweep.
+            msg8 = self.api('/control/message/send', {'team_id': team, 'to': 'cl-mutex', 'text': 'SQL-RETRY-EXPIRE-08', 'mode': 'auto'}, 202)
+            st_c8, c8_body = member.request('claim', id=msg8['id'], claim_id='claim-sql-exp')
+            self.assertEqual(st_c8, 200)
+            with self.server.members_lock:
+                self.server.desktop_claims[seat]['expires_at'] = _time.monotonic() - 1.0
+            with patch.object(self.store.messages, 'settle_unconfirmed_desktop_claim', side_effect=sqlite3.OperationalError('db locked')):
+                # Must not raise out of service_actions!
+                self.server.service_actions()
+            self.assertIn(seat, self.server.desktop_claims)
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg8['id'],)).fetchone()[0], 'submitting')
+            # Once DB recovers, next sweep settles cleanly to 'unconfirmed' and clears desktop_claims.
+            self.server.service_actions()
+            self.assertNotIn(seat, self.server.desktop_claims)
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg8['id'],)).fetchone()[0], 'unconfirmed')
+
+            # 9b. /desktop/release transient DB error retains reservation so retry with same claim_id succeeds.
+            msg9 = self.api('/control/message/send', {'team_id': team, 'to': 'cl-mutex', 'text': 'SQL-RETRY-REL-09', 'mode': 'auto'}, 202)
+            st_c9, c9_body = member.request('claim', id=msg9['id'], claim_id='claim-sql-rel')
+            self.assertEqual(st_c9, 200)
+            rev9 = c9_body['delivery']['revision']
+            with patch.object(self.store.messages, 'finish_desktop_pipe', side_effect=sqlite3.OperationalError('db locked')):
+                st_r9_fail, _ = member.request('release', id=msg9['id'], revision=rev9, claim_id='claim-sql-rel', outcome='failed')
+                self.assertEqual(st_r9_fail, 500)
+            self.assertIn(seat, self.server.desktop_claims)
+            st_r9_ok, r9_body = member.request('release', id=msg9['id'], revision=rev9, claim_id='claim-sql-rel', outcome='failed')
+            self.assertEqual(st_r9_ok, 200)
+            self.assertEqual(r9_body['status'], 'queued')
+            self.assertNotIn(seat, self.server.desktop_claims)
+            with self.store.connect() as db:
+                self.assertIsNone(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg9['id'],)).fetchone()[0])
+
+            # 9c. /desktop/received transient DB error (and invalid-revision 409) retain reservation so retry succeeds.
+            st_c9b, c9b_body = member.request('claim', id=msg9['id'], claim_id='claim-sql-ack')
+            self.assertEqual(st_c9b, 200)
+            rev9b = c9b_body['delivery']['revision']
+            # Invalid negative revision returns 409 without dropping reservation.
+            st_bad_rev, _ = member.request('received', id=msg9['id'], revision=-1, claim_id='claim-sql-ack')
+            self.assertEqual(st_bad_rev, 409)
+            self.assertIn(seat, self.server.desktop_claims)
+            # Transient SQLite OperationalError on received retains reservation.
+            with patch.object(self.store.messages, 'received', side_effect=sqlite3.OperationalError('db locked')):
+                st_ack_fail, _ = member.request('received', id=msg9['id'], revision=rev9b, claim_id='claim-sql-ack')
+                self.assertEqual(st_ack_fail, 500)
+            self.assertIn(seat, self.server.desktop_claims)
+            # Retry once DB recovers succeeds and pops desktop_claims.
+            st_ack_ok, ack_body = member.request('received', id=msg9['id'], revision=rev9b, claim_id='claim-sql-ack')
+            self.assertEqual(st_ack_ok, 200)
+            self.assertTrue(ack_body['accepted'])
+            self.assertNotIn(seat, self.server.desktop_claims)
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT delivered FROM team_messages WHERE id=?', (msg9['id'],)).fetchone()[0], 'accepted')
+
+    def test_claude_http_hook_strict_readiness_dual_scope_idempotency_and_empty_remove(self):
+        from server.global_access import configure_global_access, global_access_status
+
+        port = self.server.server_port
+        tid, ws = self.team('Claude-Dual-Scope')
+        seat = self.member(tid, 'cl-dual', 'claude')
+        sender = self.member(tid, 'ag-dual', 'antigravity')
+        self.api('/control/project', {'team_id': tid, 'action': 'install'})
+        sid = str(uuid.uuid4())
+        with self.store.connect() as db:
+            db.execute('UPDATE member_controls SET claude_session_id=? WHERE name=?', (sid, seat))
+
+        # 1. Strict readiness vs ownership: missing headers/allowedEnvVars, Stop with non-empty matcher,
+        #    and malformed JSON types must NOT report claude_steer_hook=True or crash.
+        fake_home = self.root / 'claude-strict-home'
+        cs_path = fake_home / '.claude' / 'settings.json'
+        cs_path.parent.mkdir(parents=True)
+        url = f'http://127.0.0.1:{port}/hook/claude/global'
+
+        # 1a. Missing auth fields (only type + url) -> owned=True (any_configured=True), ready=False.
+        cs_path.write_text(json.dumps({
+            'hooks': {
+                'PostToolUse': [{'matcher': '.*', 'hooks': [{'type': 'http', 'url': url}]}],
+                'Stop': [{'hooks': [{'type': 'http', 'url': url}]}],
+            },
+        }), encoding='utf-8')
+        st_no_auth = global_access_status(port, home_dir=fake_home)
+        self.assertFalse(st_no_auth['claude_steer_hook'])
+        self.assertTrue(st_no_auth['any_configured'])
+
+        # 1b. Stop with non-empty matcher -> not ready.
+        valid_handler = {
+            'type': 'http', 'url': url, 'timeout': 2,
+            'headers': {'Authorization': 'Bearer $TEAM_HUB_TOKEN'},
+            'allowedEnvVars': ['TEAM_HUB_TOKEN'],
+        }
+        cs_path.write_text(json.dumps({
+            'hooks': {
+                'PostToolUse': [{'matcher': '.*', 'hooks': [valid_handler]}],
+                'Stop': [{'matcher': 'Bash', 'hooks': [valid_handler]}],
+            },
+        }), encoding='utf-8')
+        self.assertFalse(global_access_status(port, home_dir=fake_home)['claude_steer_hook'])
+
+        # 1c. Malformed JSON types in hook entry / matcher -> safely returns False without raising.
+        cs_path.write_text(json.dumps({
+            'hooks': {
+                'PostToolUse': [{'matcher': ['.*'], 'hooks': [{'type': 'http', 'url': url, 'allowedEnvVars': 123, 'headers': 'bad', 'timeout': True}]}],
+                'Stop': [{'matcher': {'x': 1}, 'hooks': [{'type': 'http', 'url': url, 'allowedEnvVars': 'TEAM_HUB_TOKEN'}]}],
+            },
+        }), encoding='utf-8')
+        st_malformed = global_access_status(port, home_dir=fake_home)
+        self.assertFalse(st_malformed['claude_steer_hook'])
+        self.assertFalse(st_malformed['any_configured'])
+
+        # 2. Removing global access preserves pre-existing unmanaged empty ~/.claude/settings.json verbatim,
+        #    and install -> remove on pre-existing empty file does not delete it.
+        empty_home = self.root / 'claude-empty-home'
+        empty_cs = empty_home / '.claude' / 'settings.json'
+        empty_cs.parent.mkdir(parents=True)
+        orig_empty_bytes = b'{  "hooks" : { }  }\n'
+        empty_cs.write_bytes(orig_empty_bytes)
+        configure_global_access('remove', port, home_dir=empty_home)
+        self.assertTrue(empty_cs.is_file())
+        self.assertEqual(empty_cs.read_bytes(), orig_empty_bytes)
+
+        configure_global_access('install', port, home_dir=empty_home)
+        self.assertTrue(global_access_status(port, home_dir=empty_home)['claude_steer_hook'])
+        configure_global_access('remove', port, home_dir=empty_home)
+        self.assertTrue(empty_cs.is_file())
+        self.assertEqual(empty_cs.read_bytes(), orig_empty_bytes)
+
+        # 3. Dual-scope idempotency: when BOTH global and project hooks fire for the SAME host event
+        #    with TWO queued messages, only ONE message is consumed and the second remains queued.
+        self.store.messages.send(tid, sender, 'cl-dual', 'DUAL-MSG-1', None)
+        self.store.messages.send(tid, sender, 'cl-dual', 'DUAL-MSG-2', None)
+
+        r1 = self.api('/hook/claude/global', {
+            'hook_event_name': 'PostToolUse', 'session_id': sid, 'cwd': str(ws), 'tool_use_id': 'tu-same-99',
+        })
+        self.assertIn('DUAL-MSG-1', r1['hookSpecificOutput']['additionalContext'])
+        r2 = self.api(f'/hook/claude/{tid}', {
+            'hook_event_name': 'PostToolUse', 'session_id': sid, 'cwd': str(ws), 'tool_use_id': 'tu-same-99',
+        })
+        self.assertEqual(r2, {})
+        nxt = self.store.messages.next(tid, seat)
+        self.assertIsNotNone(nxt)
+        self.assertEqual(nxt['body'], 'DUAL-MSG-2')
+
+        # Same for Stop across global + project scopes with two messages queued.
+        self.store.messages.send(tid, sender, 'cl-dual', 'DUAL-MSG-3', None)
+        s1 = self.api(f'/hook/claude/{tid}', {
+            'hook_event_name': 'Stop', 'session_id': sid, 'cwd': str(ws),
+            'stop_hook_active': False, 'last_assistant_message': 'Done step 1.',
+        })
+        self.assertEqual(s1['decision'], 'block')
+        self.assertIn('DUAL-MSG-2', s1['reason'])
+        s2 = self.api('/hook/claude/global', {
+            'hook_event_name': 'Stop', 'session_id': sid, 'cwd': str(ws),
+            'stop_hook_active': False, 'last_assistant_message': 'Done step 1.',
+        })
+        self.assertEqual(s2, {})
+        nxt2 = self.store.messages.next(tid, seat)
+        self.assertIsNotNone(nxt2)
+        self.assertEqual(nxt2['body'], 'DUAL-MSG-3')
+
 if __name__ == '__main__':
     unittest.main()

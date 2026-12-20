@@ -150,6 +150,8 @@ class DesktopMember:
         self.completion = None
         self.captain_message = None
         self.pending_receipt = None
+        self.pending_release = None
+        self.pending_claim = None
         self.lock = threading.Lock()
         self.wakeup = threading.Event()
         self.runner_started = False
@@ -317,6 +319,43 @@ class DesktopMember:
                 with self.lock:
                     self.task = self.completion = None
             return
+        if self.pending_receipt is not None:
+            receipt = dict(self.pending_receipt)
+            status, _ = self.request('received', **receipt)
+            if status == 409:
+                if not self._reclaim_binding():
+                    return
+                status, _ = self.request('received', **receipt)
+            if status in (200, 409):
+                self.pending_receipt = None
+            return
+        if self.pending_release is not None:
+            rel = dict(self.pending_release)
+            status, _ = self.request('release', **rel)
+            if status == 409:
+                if not self._reclaim_binding():
+                    return
+                status, _ = self.request('release', **rel)
+            if status in (200, 409):
+                self.pending_release = None
+            return
+        if self.pending_claim is not None:
+            if self.is_session_busy():
+                return
+            claim = dict(self.pending_claim)
+            status, claim_body = self.request('claim', **claim)
+            if status == 409:
+                if not self._reclaim_binding():
+                    self.pending_claim = None
+                    return
+                status, claim_body = self.request('claim', **claim)
+            if status not in (200, 409):
+                return
+            self.pending_claim = None
+            claimed = claim_body.get('delivery') if status == 200 and isinstance(claim_body, dict) else None
+            if claimed:
+                self._deliver_claimed_peer(claimed, claim['claim_id'])
+            return
         if time.monotonic() < self.deliver_after:
             return
         status, body = self.request('poll', ready=ready)
@@ -333,31 +372,64 @@ class DesktopMember:
         if status == 200:
             self.receive_peer(body.get('delivery'))
 
+    def _deliver_claimed_peer(self, claimed, claim_id):
+        receipt = {'id': claimed['id'], 'revision': claimed['revision'], 'claim_id': claim_id}
+        try:
+            write_inbox(self.address, self.pipe_token, claimed['id'], claimed['prompt'])
+        except OSError:
+            rel = {'id': claimed['id'], 'revision': claimed['revision'], 'claim_id': claim_id, 'outcome': 'failed'}
+            self.pending_release = rel
+            try:
+                r_status, _ = self.request('release', **rel)
+                if r_status in (200, 409):
+                    self.pending_release = None
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            raise
+        trace('peer_written', session=(self.session_id or '')[:8], member=self.name,
+              msg_id=claimed['id'], instance=self.instance[:8])
+        self.pending_receipt = receipt
+        status, _ = self.request('received', **receipt)
+        if status == 409 and self._reclaim_binding():
+            status, _ = self.request('received', **receipt)
+        trace('peer_receipt', session=(self.session_id or '')[:8], member=self.name,
+              msg_id=receipt['id'], status=status)
+        if status in (200, 409):
+            self.pending_receipt = None
+
     def receive_peer(self, delivery):
         if delivery is None:
-            self.pending_receipt = None
             self._deferred_msg_id = None
             return
-        receipt = {'id': delivery['id'], 'revision': delivery['revision']}
-        if self.pending_receipt and self.pending_receipt['id'] == receipt['id']:
-            receipt = self.pending_receipt
-        else:
-            if self.is_session_busy():
-                if self._deferred_msg_id != delivery['id']:
-                    self._deferred_msg_id = delivery['id']
-                    trace('peer_deferred_busy', session=(self.session_id or '')[:8], member=self.name,
-                          msg_id=delivery['id'], instance=self.instance[:8])
-                return
-            self._deferred_msg_id = None
-            write_inbox(self.address, self.pipe_token, delivery['id'], delivery['prompt'])
-            trace('peer_written', session=(self.session_id or '')[:8], member=self.name,
-                  msg_id=delivery['id'], instance=self.instance[:8])
-            self.pending_receipt = receipt
-        status, _ = self.request('received', **receipt)
-        trace('peer_receipt', session=(self.session_id or '')[:8], member=self.name,
-              msg_id=delivery['id'], status=status)
-        if status == 200:
-            self.pending_receipt = None
+        if self.pending_receipt and self.pending_receipt['id'] == delivery['id']:
+            receipt = dict(self.pending_receipt)
+            status, _ = self.request('received', **receipt)
+            if status == 409 and self._reclaim_binding():
+                status, _ = self.request('received', **receipt)
+            trace('peer_receipt', session=(self.session_id or '')[:8], member=self.name,
+                  msg_id=receipt['id'], status=status)
+            if status in (200, 409):
+                self.pending_receipt = None
+            return
+        if self.is_session_busy():
+            if self._deferred_msg_id != delivery['id']:
+                self._deferred_msg_id = delivery['id']
+                trace('peer_deferred_busy', session=(self.session_id or '')[:8], member=self.name,
+                      msg_id=delivery['id'], instance=self.instance[:8])
+            return
+        self._deferred_msg_id = None
+        claim_id = str(uuid.uuid4())
+        self.pending_claim = {'id': delivery['id'], 'claim_id': claim_id}
+        claim_status, claim_body = self.request('claim', id=delivery['id'], claim_id=claim_id)
+        if claim_status not in (200, 409):
+            return
+        self.pending_claim = None
+        claimed = claim_body.get('delivery') if claim_status == 200 and isinstance(claim_body, dict) else None
+        if not claimed:
+            trace('peer_claim_skipped', session=(self.session_id or '')[:8], member=self.name,
+                  msg_id=delivery['id'], status=claim_status, instance=self.instance[:8])
+            return
+        self._deliver_claimed_peer(claimed, claim_id)
 
     def receive_captain_result(self, message):
         with self.lock:

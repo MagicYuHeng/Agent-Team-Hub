@@ -9,6 +9,7 @@ from pathlib import Path
 
 from server.config_utils import (
     AGENT,
+    CLAUDE_HTTP_HOOK_EVENTS,
     CODEX_BLOCK,
     NO_WINDOW,
     REPO_ROOT,
@@ -26,6 +27,7 @@ from server.config_utils import (
     mcp_config,
     read_json,
     register_hooks,
+    register_http_hooks,
     try_console_python_executable,
     try_windowless_python_executable,
     windowless_python_executable,
@@ -413,7 +415,7 @@ class Projects:
             'text': format_context(payload),
         }
 
-    def change(self, team_id, action, port, force_project_codex_hooks=False):
+    def change(self, team_id, action, port, force_project_codex_hooks=False, force_project_claude_hooks=False):
         if type(team_id) is not int or action not in ('install', 'sync', 'remove'):
             raise ValueError('请选择 Team 和操作。')
         installing = action in ('install', 'sync')
@@ -465,10 +467,10 @@ class Projects:
                     global_codex_dedupe = False
                     if installing and not force_project_codex_hooks:
                         ga = global_access_status(port)
+                        expected_prefix = f'{port}:{HOOK_SCHEMA_VERSION}:'
                         obs_row = db.execute(
                             "SELECT event FROM project_hook_events WHERE team_id=0 AND product='codex_global'",
                         ).fetchone()
-                        expected_prefix = f'{port}:{HOOK_SCHEMA_VERSION}:'
                         observed_global = bool(
                             obs_row
                             and isinstance(obs_row['event'], str)
@@ -576,6 +578,7 @@ class Projects:
         installing,
         allow_replace=False,
         dedupe_codex_global=False,
+        dedupe_claude_global=False,
         saved_installed=None,
         saved_before=None,
     ):
@@ -650,6 +653,14 @@ class Projects:
                 expected_command=owner_cmds,
                 owned_commands=owned_cmds,
             )
+            if path == '.claude/settings.local.json':
+                register_http_hooks(
+                    settings,
+                    CLAUDE_HTTP_HOOK_EVENTS,
+                    port,
+                    str(team['id']),
+                    installing=installing,
+                )
             if path == '.codex/hooks.json' and installing and dedupe_codex_global:
                 register_hooks(
                     settings,

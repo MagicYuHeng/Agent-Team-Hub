@@ -42,9 +42,9 @@
 
 ## 核心特性
 
-- **原生会话接入与持久收件队列**：每个成员绑定一条原生会话标识，消息经本机 Hub 转发并持久化在本地 SQLite 队列，离线消息安全暂存、重连后按序送达并记录回执。Codex 支持 `PostToolUse` / `Stop` Hook 同轮软引导（单次内部 HTTP 查询超时 0.45s，非端到端 SLA）与 `codex queue` 空闲排队双通道；由于当前 Codex 宿主无稳定消息关联回执，Hook 与 `codex queue` 交接均如实记录为 `accepted`（`已入队`，不做基于文本的启发式误判升级）。
+- **原生会话接入与持久收件队列**：每个成员绑定一条原生会话标识，消息经本机 Hub 转发并持久化在本地 SQLite 队列，离线消息安全暂存、重连后按序送达并记录回执。Codex 支持 `PostToolUse` / `Stop` Hook 同轮软引导（单次内部 HTTP 查询超时 0.45s，非端到端 SLA）与 `codex queue` 空闲排队双通道；Claude Code Desktop 支持本地 HTTP Hook（`PostToolUse` / `Stop`）同轮即时送达并与 Windows 命名管道空闲推送共享原子领取互斥。由于当前宿主对 Hook 注入无稳定消息关联回执，Hook 与 `codex queue` 交接均如实记录为 `accepted`（`已入队`，不做基于文本的启发式误判升级）。
 - **两类团队模式**：
-  - **分工 Team (`structured`)**：绑定单一项目工作区，支持成员独立职位（`captain` / `worker` / `reviewer` / `helper` / `reviewer+helper`）、负责工作树、按版本增量 Hook 注入（版本未变时静默跳过以保护前缀缓存），以及三栏式 `AGENTS.md` 与角色规范工作台（漂移对比、跨树查类似替换/移除、批量添加、按树单文件安全提交）。
+  - **分工 Team (`structured`)**：绑定单一项目工作区，支持成员独立职位（`captain` / `worker` / `reviewer` / `helper` / `reviewer+helper`）、负责工作树、按版本增量 Hook 注入（版本未变时静默跳过以保护前缀缓存），以及三栏式 `AGENTS.md` 与角色规范工作台（支持带共享标记的容器根自动纳入共享组、从零创建/批量按位置插入共享规范块、漂移对比、跨树查类似替换/移除、批量添加、按树单文件安全提交）。
   - **无分工 Team (`peer`)**：不绑定工作区、零团队身份注入，所有成员平级沟通，仅保留可选短备注与成员变动轻提醒，适合多个独立项目联合开发。
 - **零外部后端依赖**：服务端完全基于 Python 3.11+ 标准库与本机 SQLite，管理台为原生 ES Modules 静态网页（零前端构建步骤，内置浅色暖纸 / 深色石墨一键切换）。
 
@@ -127,7 +127,7 @@ python hub.py --workspace .\fixtures
 1. **创建 Team**：首次解锁后选择「创建分工 Team」（指定项目总工作区路径）或「创建无分工 Team」（无需路径，跨项目平级联调）。
 2. **接入客户端**：
    - **分工 Team**：进入「工作区」页点击 **部署 Hook**，Hub 会自动向总工作区及全部 Git worktree 合并写入客户端配置，并通过 `.git/info/exclude` 忽略未跟踪托管文件（非 Git 目录、已被 Git 追踪的文件或只读目录需手动处理）。
-   - **无分工 Team**：在「成员」页底部点击 **配置全局接入**，一键写入用户级 Claude / Codex MCP 与 Codex 零注入验票/收件钩子（不改动任何独立项目目录）。
+   - **无分工 Team**：在「成员」页底部点击 **配置全局接入**，一键合并写入用户级 Claude（`~/.claude.json` MCP + `~/.claude/settings.json` `PostToolUse`/`Stop` 本地 HTTP Hook）与 Codex（`~/.codex/config.toml` MCP + `~/.codex/hooks.json` 验票/收件钩子），零身份注入且不改动任何独立项目目录；点击 **移除全局接入** 可清理受管项并保留无关配置与既有空文件。
 3. **新增成员并绑定原会话**：点击 **新增成员**，选择对应的客户端产品，保存后点 **绑定** 获取配对码或绑定指引，在目标原聊天完成一次绑定即可开始用 `team_send`、`team_members`、`team_whoami` 互发消息。
 
 > [!IMPORTANT]
@@ -142,7 +142,7 @@ python hub.py --workspace .\fixtures
 | **Antigravity App** | Windows 11（实机联调已验证，未记录具体 build 号） | 原生支持 | 原生聊天 ID 自动恢复 | Aux Relay 侧栏推送（需打开侧栏） | `.agents/hooks.json` (`PreInvocation`) |
 | **AGY CLI** | Windows 11（实机联调已验证，未记录具体 build 号） | 原生支持 | `team_cli_restore()` 自动恢复 | 后台 `wait-inbox` 任务唤醒 + Hook 兜底 | `.agents/hooks.json` (`PreInvocation`) |
 | **AGY ACP (自定义宿主)** | Windows 11（自定义 ACP 宿主协议 v1 隔离测试 + 联调） | 原生支持 | 持久 `session_id` + `instance` 恢复 | 宿主批量 `/acp/poll` 空闲注入 | `/acp/context` 按版本增量注入 |
-| **Claude Code Desktop** | Windows 11（实机联调已验证，未记录具体 build 号） | 用户级全局 MCP | `CLAUDE_CODE_SESSION_ID` 自动恢复 | Windows 命名管道推送（实验性本地集成） | `.claude/settings.local.json` (`UserPromptSubmit`) |
+| **Claude Code Desktop** | Windows 11（实机联调已验证，未记录具体 build 号） | 用户级全局 MCP + 本地 HTTP Hook | `CLAUDE_CODE_SESSION_ID` 自动恢复 | `PostToolUse` / `Stop` 本地 HTTP Hook 同轮投递（需客户端环境 `TEAM_HUB_TOKEN`）+ Windows 命名管道空闲推送（原子互斥） | `.claude/settings.local.json` (`UserPromptSubmit` + 本地 HTTP Hook) |
 | **Codex Desktop** | Windows 11 · Codex Desktop `26.1120.6357.0` / `codex-cli 0.164.0`（沙箱 Hook 实测 + 隔离单测通过；本快照发布后待生产原会话复测） | 用户级全局 MCP + Hook | 原生线程 ID 持久绑定 | `PostToolUse` / `Stop` Hook 同轮软引导（优先）+ `codex queue` 空闲排队回退（需审批 Hook） | `.codex/hooks.json` (`UserPromptSubmit`, `schema v5`) |
 
 > **关于历史目录名 `mcp-aux-relay-plugin`**：Antigravity App 与 AGY CLI 共用的插件安装目录沿用了早期开发时的包名 `mcp-aux-relay-plugin`（位于 `~/.gemini/config/plugins/mcp-aux-relay-plugin`），以保证已有用户的平滑升级与侧栏插件 ID 兼容；其实际功能就是 Agent Team Hub 的 Antigravity 本地消息中继插件。
@@ -174,17 +174,19 @@ python hub.py --workspace .\fixtures
 </details>
 
 <details>
-<summary><strong>2. Claude Code Desktop（支持跨项目全局 MCP 接入）</strong></summary>
+<summary><strong>2. Claude Code Desktop（支持跨项目全局 MCP + 同轮本地 HTTP Hook）</strong></summary>
 
 ```text
-请帮我为本机 Claude Code Desktop 配置 Agent Team Hub 跨项目全局 MCP（仅添加 MCP 工具，不注入任何全局 Hook）：
-1. 确认用户级环境变量 TEAM_HUB_TOKEN 已存在（与 Team Hub 使用的令牌一致）；如缺失请提醒我先运行 <仓库绝对路径>/Start-Hub.ps1 自动生成。
-2. 优先方式：直接在 Team Hub 管理台的无分工 Team 页面点击「配置全局接入」。
-   如需手动配置，请先安全备份 ~/.claude.json，再在顶层 mcpServers 中合并添加名为 "team-hub" 的 stdio MCP 配置（保留已有其他服务）：
-   - type: "stdio"
-   - command: 本机 Python 3.11+ 可执行文件绝对路径
-   - args: ["<仓库绝对路径>/probes/desktop_inbox.py", "58767"]
-3. 完成后提醒我重启 Claude Code Desktop，并在目标原会话中执行管理台生成的 bind_team_member(...) 绑定指令。
+请帮我为本机 Claude Code Desktop 配置 Agent Team Hub 跨项目全局接入（添加 stdio MCP 与 PostToolUse/Stop 本机回环 HTTP Hook，不注入 SessionStart 或 UserPromptSubmit）：
+1. 确认用户级环境变量 TEAM_HUB_TOKEN 已存在（与 Team Hub 使用的令牌一致，且 Claude Code Desktop 进程能继承该变量，HTTP Hook 鉴权依赖 allowedEnvVars: ["TEAM_HUB_TOKEN"]）；如缺失请提醒我先运行 <仓库绝对路径>/Start-Hub.ps1 自动生成。
+2. 优先方式（推荐）：直接在 Team Hub 管理台的无分工 Team 页面点击「配置全局接入」，自动备份并合并写入 ~/.claude.json 与 ~/.claude/settings.json（后续点击「移除全局接入」可仅清理受管项并保留原有配置）。
+   如需手动配置，请先安全备份 ~/.claude.json 与 ~/.claude/settings.json：
+   - ~/.claude.json：在顶层 mcpServers 中合并添加名为 "team-hub" 的 stdio MCP 配置（保留已有其他服务）：
+     - type: "stdio"
+     - command: 本机 Python 3.11+ 可执行文件绝对路径（Windows 推荐同目录 pythonw.exe）
+     - args: ["<仓库绝对路径>/probes/desktop_inbox.py", "58767"]
+   - ~/.claude/settings.json：在 hooks.PostToolUse（matcher: ".*"）与 hooks.Stop（无 matcher）中各合并一条指向 http://127.0.0.1:58767/hook/claude/global 的 HTTP Hook（timeout: 2，headers: {"Authorization": "Bearer $TEAM_HUB_TOKEN"}，allowedEnvVars: ["TEAM_HUB_TOKEN"]）；注意该 Hook 会经本机回环发送工具事件载荷（上限 8 MiB），未绑定会话或超限载荷均以 200 {} 静默放行，不阻塞回合。
+3. 完成后提醒我重启 Claude Code Desktop，并在目标原会话中执行管理台生成的 bind_team_member(...) 绑定指令（如为旧版 Team Hub 升级，务必先重启已运行的 Claude Desktop MCP 进程再启用新的本地 HTTP Hook，以确保管道通道走 /desktop/claim 原子互斥）。
 ```
 
 </details>
