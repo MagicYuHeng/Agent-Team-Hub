@@ -1635,8 +1635,10 @@ class DocsAndWorktreesTest(HubTestCase):
 
         # 4g. PermissionError / unreadable MUST NOT be treated as deleted (P1.3)!
         real_lstat = os.lstat
+        wt2_agents_abs_4g = os.path.normcase(os.path.abspath(str((wt_x2 / 'AGENTS.md').resolve())))
+
         def perm_err_on_wt2(path, *a, **kw):
-            if Path(path).resolve(strict=False) == (wt_x2 / 'AGENTS.md').resolve(strict=False):
+            if os.path.normcase(os.path.abspath(os.fspath(path))) == wt2_agents_abs_4g:
                 raise PermissionError('transient lock')
             return real_lstat(path, *a, **kw)
         with patch('docs_store.os.lstat', side_effect=perm_err_on_wt2):
@@ -1712,12 +1714,14 @@ class DocsAndWorktreesTest(HubTestCase):
         # 4k. External symlink AGENTS.md escaping workspace root -> link_escape refused on read AND write (409)!
         outside_file = self.root / 'outside-secret-agents.md'
         outside_file.write_text('# Outside Secret\n\n<!-- SHARED-START -->\n- 越界外链内容。\n<!-- SHARED-END -->\n', encoding='utf-8')
+        outside_resolved = outside_file.resolve()
         real_resolve = Path.resolve
         wt2_agents = wt_x2 / 'AGENTS.md'
+        wt2_agents_abs_4k = os.path.normcase(os.path.abspath(str(wt2_agents.resolve())))
 
         def fake_escape_resolve(self_p, *a, **kw):
-            if os.path.normcase(str(self_p)) == os.path.normcase(str(wt2_agents)):
-                return outside_file
+            if os.path.normcase(os.path.abspath(str(self_p))) == wt2_agents_abs_4k:
+                return outside_resolved
             return real_resolve(self_p, *a, **kw)
 
         with patch.object(Path, 'resolve', fake_escape_resolve):
@@ -1788,20 +1792,20 @@ class DocsAndWorktreesTest(HubTestCase):
         #     refused on save/save_shared/accept_shared/rollback, and mid-batch symlink swap rolls back first tree cleanly!
         in_ws_target = repo_x / 'shared-target-inside.md'
         in_ws_target.write_text('# Target Inside\n\n<!-- SHARED-START -->\n- 根内链接共享。\n<!-- SHARED-END -->\n', encoding='utf-8')
+        in_ws_target_resolved = in_ws_target.resolve()
         real_is_link = ds_mod._is_symlink_or_reparse
         wt2_agents_path = wt_x2 / 'AGENTS.md'
+        wt2_agents_abs_4m = os.path.normcase(os.path.abspath(str(wt2_agents_path.resolve())))
+        wt2_st_4m = wt2_agents_path.stat()
         real_resolve_2 = Path.resolve
 
-        def fake_in_ws_symlink_lstat(lst_obj):
-            return True
-
         def fake_in_ws_resolve(self_p, *a, **kw):
-            if os.path.normcase(str(self_p)) == os.path.normcase(str(wt2_agents_path)):
-                return in_ws_target.resolve()
+            if os.path.normcase(os.path.abspath(str(self_p))) == wt2_agents_abs_4m:
+                return in_ws_target_resolved
             return real_resolve_2(self_p, *a, **kw)
 
         def fake_is_link_only_wt2(lst_obj):
-            if lst_obj.st_ino == wt2_agents_path.stat().st_ino and lst_obj.st_dev == wt2_agents_path.stat().st_dev:
+            if lst_obj.st_ino == wt2_st_4m.st_ino and lst_obj.st_dev == wt2_st_4m.st_dev:
                 return True
             return real_is_link(lst_obj)
 
