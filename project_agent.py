@@ -67,10 +67,6 @@ def format_context(result):
         sections.append(result['profile'])
     if result.get('team_rules'):
         sections.append(result['team_rules'])
-    if result.get('has_ai'):
-        sections.append(
-            '阶段进度存档提醒：当前工作树包含 `.ai/CURRENT.md`，修改代码前请先核对当前交接状态，完成阶段工作提交时按项目约定同步归档。'
-        )
     return '\n\n'.join(sections)
 
 

@@ -412,14 +412,45 @@ def _extract_shared(text):
     return info['start'], info['end'], info['body']
 
 
-def _replace_shared(target_text, new_shared_body):
-    found = _extract_shared(target_text)
-    if not found:
+def _shared_marker_char_spans(text):
+    """Return exact character offset spans ((s_start, s_end), (e_start, e_end)) of valid marker lines, or None."""
+    info = _inspect_shared_markers(text)
+    if info['state'] != 'valid':
         return None
-    start, end, _ = found
-    lines = target_text.splitlines()
-    rebuilt = lines[:start] + [SHARED_START, new_shared_body.strip(), SHARED_END] + lines[end + 1:]
-    return '\n'.join(rebuilt).rstrip() + '\n'
+    s_idx, e_idx = info['start'], info['end']
+    raw = text or ''
+    pos = 0
+    s_span = None
+    e_span = None
+    for idx, line in enumerate(raw.splitlines(keepends=True)):
+        end_pos = pos + len(line)
+        if idx == s_idx:
+            s_span = (pos, end_pos)
+        elif idx == e_idx:
+            e_span = (pos, end_pos)
+            break
+        pos = end_pos
+    if s_span is None or e_span is None:
+        return None
+    return s_span, e_span
+
+
+def _replace_shared(target_text, new_shared_body):
+    spans = _shared_marker_char_spans(target_text)
+    if not spans:
+        return None
+    (s_start, s_end), (e_start, e_end) = spans
+    raw = target_text or ''
+    eol = '\r\n' if '\r\n' in raw else '\n'
+    start_line_raw = raw[s_start:s_end]
+    end_line_raw = raw[e_start:e_end]
+    # Preserve original indentation and trailing line ending of marker lines, and all surrounding text verbatim.
+    start_has_eol = start_line_raw.endswith('\r\n') or start_line_raw.endswith('\n')
+    start_piece = start_line_raw if start_has_eol else (start_line_raw + eol)
+    clean_body = (new_shared_body or '').replace('\r\n', '\n').strip()
+    body_lines = clean_body.split('\n') if clean_body else []
+    inner = (eol.join(body_lines) + eol) if body_lines else ''
+    return raw[:s_start] + start_piece + inner + end_line_raw + raw[e_end:]
 
 
 def _insert_shared_block(existing_text, shared_body, position='end', section_heading=''):

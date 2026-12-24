@@ -135,10 +135,14 @@ class TeamsAndMessagesTest(HubTestCase):
             'team_id': team, 'product': 'codex', 'session_id': s_help, 'event': 'compact', 'paths': [str(project)]})
         self.assertEqual(ctx_rev['role'], 'reviewer')
         self.assertEqual(ctx_help['role'], 'helper')
-        self.assertTrue(ctx_rev['has_ai'])
+        self.assertNotIn('has_ai', ctx_rev)
         self.assertIn('Reviewer', ctx_rev['profile'])
         self.assertIn('Helper', ctx_help['profile'])
         self.assertIn('小队协作约定', ctx_rev['team_rules'])
+        from project_agent import format_context
+        formatted_ctx = format_context(ctx_rev)
+        self.assertNotIn('阶段进度存档提醒', formatted_ctx)
+        self.assertNotIn('.ai/CURRENT.md', formatted_ctx)
         # Unbound third Codex chat gets empty context.
         self.assertEqual(self.api('/project/context', {
             'team_id': team, 'product': 'codex', 'session_id': s_unbound,

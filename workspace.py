@@ -124,7 +124,6 @@ def discover_worktrees(workspace):
             'relative': rel,
             'branch': branch,
             'is_root': rel == '',
-            'has_ai': (resolved / '.ai' / 'CURRENT.md').is_file(),
         }
 
     try:
@@ -195,29 +194,6 @@ def _rel_with_prefix(prefix, relative):
     return f'{prefix}/{relative}' if prefix else relative
 
 
-def _detect_has_ai(root, paths, member_worktree=''):
-    for raw in paths or ():
-        if isinstance(raw, str) and raw and Path(raw).is_absolute():
-            try:
-                current = Path(raw).resolve()
-            except OSError:
-                continue
-            if not current.is_relative_to(root):
-                continue
-            cursor = current if current.is_dir() else current.parent
-            while cursor.is_relative_to(root):
-                if (cursor / '.ai' / 'CURRENT.md').is_file():
-                    return True
-                if cursor == root:
-                    break
-                cursor = cursor.parent
-    if member_worktree:
-        candidate = root / member_worktree / '.ai' / 'CURRENT.md'
-        if candidate.is_file():
-            return True
-    return (root / '.ai' / 'CURRENT.md').is_file()
-
-
 def _hook_commands_from_json(raw_bytes):
     if not raw_bytes:
         return set()
@@ -277,6 +253,7 @@ class Projects:
         discovered = [dict(item) for item in (discover_worktrees(workspace) if worktrees is None else worktrees)]
         rows = {row['relative']: row['installed'] for row in db.execute(
             'SELECT relative,installed FROM project_files WHERE team_id=?', (team_id,))}
+        views_map = self.store.docs.worktree_views_map(db, team_id)
         for item in discovered:
             key = _rel_with_prefix(item['relative'], PROFILE)
             installed_profile = rows.get(key)
@@ -291,6 +268,13 @@ class Projects:
                     version = 0
             item['deployed'] = bool(installed_profile is not None and version > 0)
             item['up_to_date'] = bool(item['deployed'] and version >= HOOK_SCHEMA_VERSION)
+            item['view'] = views_map.get(item['relative']) or {
+                'mode': 'none',
+                'status_file': '',
+                'records_dirs': [],
+                'doc_links': [],
+                'configured': False,
+            }
         return discovered
 
     def observed(self, team_id, product):
@@ -372,7 +356,6 @@ class Projects:
         out = identity | {
             'profile': load_role_bundle(root, identity['role']),
             'team_rules': load_team_rules(root),
-            'has_ai': _detect_has_ai(root, paths, identity.get('worktree_raw', '')),
             'mode': mode,
         }
         if cli_delivery:
@@ -405,7 +388,6 @@ class Projects:
         payload = identity | {
             'profile': load_role_bundle(root, identity['role']) if root else '',
             'team_rules': load_team_rules(root) if root else '',
-            'has_ai': _detect_has_ai(root, paths or [], identity.get('worktree_raw', '')) if root else False,
             'mode': mode,
         }
         from project_agent import format_context

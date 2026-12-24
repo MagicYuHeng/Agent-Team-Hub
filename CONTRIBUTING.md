@@ -6,7 +6,7 @@ Thank you for your interest in improving **Agent Team Hub**! This project aims t
 
 - `hub.py`: CLI entrypoint, `HubServer`, `HubHandler` (auth, static whitelist, thin delegation), and `TaskRunner`.
 - `server/`: Internal backend modules (`config_utils.py`, `global_access.py`, `http_utils.py`, `store.py`, `routes_control.py`, `routes_clients.py`). Keep `server/__init__.py` empty and avoid reverse-importing `hub.py`.
-- `doc_engine/`: Stateless text/diff/clause-similarity helpers (`text_ops.py`) and Git single-file commit / `.ai` inspection (`git_ops.py`).
+- `doc_engine/`: Stateless text/diff/clause-similarity helpers (`text_ops.py`) and Git single-file commit / per-worktree read-only overview (`git_ops.py`).
 - `docs_store.py`, `teams.py`, `messages.py`, `workspace.py`, `codex_native.py`, `claude_worker.py`, `project_agent.py`: Core domain modules and client Hook/MCP adapters.
 - `console/`: Zero-build native browser ES Modules (`console.js` + `modules/{core,members,messages,workspace,docs_diff,docs_studio}.js`). Every served file must be explicitly registered in `CONSOLE_FILES` inside `hub.py` (never expose `console/package.json`).
 - `integrations/antigravity/` & `probes/`: Antigravity / AGY CLI plugin source and Claude Desktop inbox bridge.

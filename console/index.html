@@ -147,6 +147,7 @@
             <div class="title-with-badge">
               <h2 id="active-team-name">成员与分工</h2>
               <span id="active-team-mode-badge" class="tag-soft" hidden></span>
+              <button id="team-rename-btn" type="button" class="btn-ghost btn-sm">改名</button>
             </div>
             <button id="open-new-member" type="button" class="btn-primary btn-sm">新增成员</button>
           </div>
@@ -232,6 +233,27 @@
                 <span id="doc-drift-text">共享规范与基准有漂移</span>
                 <div class="btn-group">
                   <button id="doc-toggle-drift-diff" type="button" class="btn-ghost btn-sm">查看漂移对比</button>
+                </div>
+              </div>
+
+              <div id="doc-shared-versions-panel" class="shared-versions-panel" hidden>
+                <div class="shared-versions-head">
+                  <strong id="shared-ext-title">共享规范存在多个版本</strong>
+                  <div id="shared-pair-bar" class="btn-group" hidden>
+                    <select id="shared-pair-left" aria-label="对比版本 A"></select>
+                    <span class="muted-label">vs</span>
+                    <select id="shared-pair-right" aria-label="对比版本 B"></select>
+                    <button id="shared-pair-diff-btn" type="button" class="btn-ghost btn-sm">互相对比</button>
+                  </div>
+                </div>
+                <div id="shared-broken-box" class="stack-sm" hidden></div>
+                <div id="shared-versions-list" class="stack-sm"></div>
+                <div id="shared-adopt-footer" class="shared-adopt-footer" hidden>
+                  <label class="check-inline">
+                    <input id="shared-adopt-commit" type="checkbox">
+                    <span>采纳并同步后同时提交 AGENTS.md</span>
+                  </label>
+                  <span class="muted-label">已匹配选定版本的工作树不会重复写盘；存在未采纳独立外改的工作树会自动跳过 Git 提交</span>
                 </div>
               </div>
 
@@ -609,6 +631,25 @@
     </form>
   </dialog>
 
+  <!-- Rename Team Dialog -->
+  <dialog id="rename-team-dialog" aria-labelledby="rename-team-title">
+    <div class="dialog-head">
+      <h2 id="rename-team-title">重命名 Team</h2>
+      <button type="button" class="btn-icon" data-close-dialog="rename-team-dialog" aria-label="关闭">&times;</button>
+    </div>
+    <form id="rename-team-form" class="stack">
+      <div class="field">
+        <label for="rename-team-name">Team 名称 <span class="req">*</span></label>
+        <input id="rename-team-name" required maxlength="60" autocomplete="off">
+      </div>
+      <p id="rename-team-error" class="field-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn-ghost btn-sm" data-close-dialog="rename-team-dialog">取消</button>
+        <button type="submit" class="btn-primary btn-sm">保存</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Add / Edit Member Dialog -->
   <dialog id="member-dialog" aria-labelledby="member-dialog-title">
     <div class="dialog-head">
@@ -733,24 +774,111 @@
     </form>
   </dialog>
 
-  <!-- .ai Read-only Archive Preview Dialog -->
-  <dialog id="ai-preview-dialog" class="dialog-wide" aria-labelledby="ai-preview-title">
+  <!-- Worktree Read-only Overview & Explicit View Config Dialog -->
+  <dialog id="worktree-overview-dialog" class="dialog-wide" aria-labelledby="wt-overview-title">
     <div class="dialog-head">
-      <h2 id="ai-preview-title">.ai 存档（只读）</h2>
-      <button type="button" class="btn-icon" data-close-dialog="ai-preview-dialog" aria-label="关闭">&times;</button>
+      <h2 id="wt-overview-title">工作树概览（只读）</h2>
+      <button type="button" class="btn-icon" data-close-dialog="worktree-overview-dialog" aria-label="关闭">&times;</button>
     </div>
     <div class="stack">
-      <div class="mini-seg" role="tablist" aria-label=".ai 预览视图">
-        <button id="ai-tab-current" type="button" class="mini-seg-btn active" data-ai-tab="current">CURRENT</button>
-        <button id="ai-tab-logs" type="button" class="mini-seg-btn" data-ai-tab="logs">交接日志</button>
+      <div class="overview-bar">
+        <div class="mini-seg" role="tablist" aria-label="工作树概览视图">
+          <button id="wt-tab-git" type="button" class="mini-seg-btn active" data-wt-tab="git">Git 活动</button>
+          <button id="wt-tab-status" type="button" class="mini-seg-btn" data-wt-tab="status" hidden>进度文件</button>
+          <button id="wt-tab-records" type="button" class="mini-seg-btn" data-wt-tab="records" hidden>记录目录</button>
+          <button id="wt-tab-links" type="button" class="mini-seg-btn" data-wt-tab="links" hidden>规则与文档</button>
+          <button id="wt-tab-config" type="button" class="mini-seg-btn" data-wt-tab="config">映射配置</button>
+        </div>
+        <button id="wt-overview-refresh" type="button" class="btn-ghost btn-sm">刷新</button>
       </div>
-      <div id="ai-pane-current" class="stack">
-        <div id="ai-current-meta" class="meta-line"></div>
-        <pre id="ai-current-content" class="preview-pre"></pre>
+
+      <!-- Pane 1: Git Activity -->
+      <div id="wt-pane-git" class="stack-sm">
+        <div id="wt-git-meta" class="meta-line"></div>
+        <details id="wt-git-dirty-wrap" class="dirty-details" hidden>
+          <summary id="wt-git-dirty-summary" class="muted-label">查看未提交文件</summary>
+          <ul id="wt-git-dirty-list" class="flat-list flat-list-inset"></ul>
+        </details>
+        <ul id="wt-git-commits" class="flat-list flat-list-inset"></ul>
+        <pre id="wt-git-commit-detail" class="preview-pre" hidden></pre>
       </div>
-      <div id="ai-pane-logs" class="stack" hidden>
-        <ul id="ai-log-list" class="flat-list flat-list-inset"></ul>
-        <pre id="ai-log-content" class="preview-pre" hidden></pre>
+
+      <!-- Pane 2: Status File -->
+      <div id="wt-pane-status" class="stack-sm" hidden>
+        <div id="wt-status-meta" class="meta-line"></div>
+        <pre id="wt-status-content" class="preview-pre"></pre>
+      </div>
+
+      <!-- Pane 3: Records Directories -->
+      <div id="wt-pane-records" class="stack-sm" hidden>
+        <div class="overview-bar">
+          <div id="wt-records-dir-bar" class="meta-line"></div>
+          <div class="mini-seg" role="group" aria-label="记录排序">
+            <button id="wt-sort-mtime" type="button" class="mini-seg-btn active" data-wt-sort="mtime">按时间</button>
+            <button id="wt-sort-name" type="button" class="mini-seg-btn" data-wt-sort="name">按名称</button>
+          </div>
+        </div>
+        <ul id="wt-records-list" class="flat-list flat-list-inset"></ul>
+        <div id="wt-record-meta" class="meta-line" hidden></div>
+        <pre id="wt-record-content" class="preview-pre" hidden></pre>
+      </div>
+
+      <!-- Pane 4: Optional Rule / Doc Links -->
+      <div id="wt-pane-links" class="stack-sm" hidden>
+        <ul id="wt-links-list" class="flat-list flat-list-inset"></ul>
+        <div id="wt-link-meta" class="meta-line" hidden></div>
+        <pre id="wt-link-content" class="preview-pre" hidden></pre>
+      </div>
+
+      <!-- Pane 5: Per-Worktree Explicit View Mapping Config -->
+      <div id="wt-pane-config" class="stack-sm" hidden>
+        <form id="wt-view-config-form" class="stack-sm">
+          <div class="overview-bar">
+            <span class="muted-label">仅保存于 Hub 本地数据库，默认只展示当前工作树 Git 活动，不做隐式扫描。</span>
+            <div class="btn-group">
+              <button id="wt-cfg-preset-ai" type="button" class="btn-ghost btn-sm">填入 .ai 预设</button>
+              <button id="wt-cfg-reset" type="button" class="btn-danger-ghost btn-sm">重置为仅 Git</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="wt-cfg-mode">当前工作树展示模式</label>
+            <select id="wt-cfg-mode">
+              <option value="none">未配置（仅 Git 活动）</option>
+              <option value="status_only">指定单进度文件</option>
+              <option value="status_and_records">进度 + 记录目录</option>
+            </select>
+          </div>
+
+          <div id="wt-cfg-status-wrap" class="field" hidden>
+            <label for="wt-cfg-status-file">进度文件相对路径</label>
+            <input id="wt-cfg-status-file" maxlength="240" autocomplete="off" spellcheck="false"
+                   placeholder="例如 CURRENT.md 或 .ai/CURRENT.md">
+            <span id="wt-cfg-status-hint" class="muted-label"></span>
+          </div>
+
+          <div id="wt-cfg-records-wrap" class="field" hidden>
+            <label for="wt-cfg-records-dirs">记录目录（每行一项：相对路径 或 标签 | 相对路径）</label>
+            <textarea id="wt-cfg-records-dirs" class="compact-textarea" rows="3" spellcheck="false"
+                      placeholder="例如：&#10;重要节点 | docs/milestones&#10;历史归档 | docs/archive"></textarea>
+          </div>
+
+          <div class="field">
+            <label for="wt-cfg-doc-links">可选规则与文档入口（任意模式可用，每行一项：相对路径 或 标签 | 相对路径）</label>
+            <textarea id="wt-cfg-doc-links" class="compact-textarea" rows="2" spellcheck="false"
+                      placeholder="例如：&#10;项目规范 | AGENTS.md&#10;运行手册 | docs/RUNBOOK.md"></textarea>
+          </div>
+
+          <div id="wt-cfg-copy-wrap" class="field" hidden>
+            <label>同时复制到以下工作树（可选，不做隐式继承）</label>
+            <div id="wt-cfg-copy-checks" class="commit-checks"></div>
+          </div>
+
+          <p id="wt-cfg-error" class="field-error" role="alert"></p>
+          <div class="dialog-actions">
+            <button id="wt-cfg-save" type="submit" class="btn-primary btn-sm">保存配置</button>
+          </div>
+        </form>
       </div>
     </div>
   </dialog>
@@ -766,6 +894,7 @@
       <pre id="rev-preview-content" class="preview-pre"></pre>
       <div class="dialog-actions">
         <button type="button" class="btn-ghost btn-sm" data-close-dialog="rev-preview-dialog">关闭</button>
+        <button id="rev-load-editor" type="button" class="btn-ghost btn-sm" hidden>载入编辑器</button>
         <button id="rev-rollback-confirm" type="button" class="btn-primary btn-sm">回档此版本</button>
       </div>
     </div>

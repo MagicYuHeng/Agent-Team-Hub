@@ -23,19 +23,95 @@ let activeDocWorktree = '';
 let activeInspector = 'history'; // 'history' | 'similar' | 'append' | 'sync'
 let currentDocData = null;
 let agentsOverview = null;
+// Atomic committed view snapshot: null while loading or after a load error.
+// { seq, teamId, workspaceRoot, docKey, agentsMode, worktree, docData, overview, readOnly }
+let activeView = null;
+let previewRevMeta = null; // { seq, teamId, workspaceRoot, revId, content, isSharedHistory }
+let lastCommittedRootKey = '';      // `${teamId}|${workspaceRoot}`
+let createSharedDraftRootKey = '';  // `${teamId}|${workspaceRoot}` that owns current create_shared textarea draft
 let similarThreshold = 0.55;
 let similarActionMode = 'remove'; // 'remove' | 'replace'
 let similarMatches = [];
-let previewRevId = null;
 let docLoadSeq = 0;
 let refreshFn = () => Promise.resolve();
+
+function clearCrossRootInputs({ clearEditor = false } = {}) {
+  for (const id of ['append-text-input', 'append-note', 'similar-query-input', 'similar-replace-input', 'similar-remove-note', 'doc-note']) {
+    const node = byId(id);
+    if (node) node.value = '';
+  }
+  if (clearEditor) {
+    const ta = byId('doc-textarea');
+    if (ta) ta.value = '';
+  }
+}
+
+function setWriteControlsDisabled(disabled) {
+  const saveBtn = byId('doc-save-btn');
+  if (saveBtn) saveBtn.disabled = disabled;
+  const resetBtn = byId('doc-reset-btn');
+  if (resetBtn) resetBtn.disabled = disabled;
+  const acceptBtn = byId('doc-accept-external-btn');
+  if (acceptBtn) acceptBtn.disabled = disabled;
+  const simRmBtn = byId('similar-remove-btn');
+  if (simRmBtn && disabled) simRmBtn.disabled = true;
+  const appBtn = byId('append-apply-btn');
+  if (appBtn && disabled) appBtn.disabled = true;
+  const sharedPanel = byId('doc-shared-versions-panel');
+  if (sharedPanel && disabled) {
+    for (const btn of sharedPanel.querySelectorAll('button')) {
+      btn.disabled = true;
+    }
+  }
+}
+
+function invalidateActiveView({ closeModals = true, clearBatch = true } = {}) {
+  activeView = null;
+  currentDocData = null;
+  setWriteControlsDisabled(true);
+  closeInlineDiff();
+  if (closeModals) {
+    previewRevMeta = null;
+    const dlg = byId('rev-preview-dialog');
+    if (dlg && dlg.open && typeof dlg.close === 'function') {
+      dlg.close();
+    }
+  }
+  if (clearBatch) {
+    similarMatches = [];
+    const simList = byId('similar-results-list');
+    if (simList) simList.replaceChildren();
+    const simChecks = byId('similar-commit-checks');
+    if (simChecks) simChecks.replaceChildren();
+    const simCommitBox = byId('similar-commit-box');
+    if (simCommitBox) simCommitBox.hidden = true;
+    const appMatrix = byId('append-wt-matrix');
+    if (appMatrix) appMatrix.replaceChildren();
+  }
+}
+
+function requireCommittedView(team) {
+  const snap = activeView;
+  if (!team || !snap || snap.seq !== docLoadSeq || snap.teamId !== team.id || !snap.workspaceRoot) {
+    return null;
+  }
+  if (snap.teamWorkspace && team.workspace && snap.teamWorkspace !== team.workspace) {
+    return null;
+  }
+  return snap;
+}
 
 export function hasAgentsOverview() {
   return Boolean(agentsOverview);
 }
 
 export function resetDocsOverview() {
+  docLoadSeq += 1;
   agentsOverview = null;
+  lastCommittedRootKey = '';
+  createSharedDraftRootKey = '';
+  clearCrossRootInputs({ clearEditor: activeAgentsMode === 'create_shared' });
+  invalidateActiveView({ closeModals: true, clearBatch: true });
   if (activeAgentsMode === 'create_shared') {
     activeAgentsMode = 'shared';
   }
@@ -46,6 +122,11 @@ export function setActiveDocWorktree(wt) {
 }
 
 export function selectAlertDoc(docKey, target = '') {
+  if (docKey === 'agents_shared') {
+    activeDocKey = 'agents';
+    activeAgentsMode = 'shared';
+    return;
+  }
   activeDocKey = docKey;
   if (docKey === 'agents') {
     activeAgentsMode = 'worktree';
@@ -70,15 +151,17 @@ export function switchInspector(name) {
 
 export function renderLeftRail(team) {
   const alerts = team.external_alerts || [];
+  const sharedAlert = alerts.find(a => a.doc_key === 'agents_shared');
   const alertWtSet = new Set(alerts.filter(a => a.doc_key === 'agents').map(a => a.target || ''));
-  const alertRoleSet = new Set(alerts.filter(a => a.doc_key !== 'agents').map(a => a.doc_key));
+  const alertRoleSet = new Set(alerts.filter(a => a.doc_key !== 'agents' && a.doc_key !== 'agents_shared').map(a => a.doc_key));
 
   const tree = byId('agents-tree-list');
   const nodes = [];
   const sg = agentsOverview?.shared_group || {};
+  const sgExt = sg.external || null;
   const wts = agentsOverview?.worktrees || [];
 
-  if (sg.count > 0) {
+  if (sg.count > 0 || sgExt?.broken_members?.length) {
     const li = el('li');
     const btn = el('button', 'tree-item-btn tree-shared');
     btn.type = 'button';
@@ -86,10 +169,19 @@ export function renderLeftRail(team) {
     const main = el('span', 'tree-main');
     main.append(el('span', 'tree-title', '★ 主项目共享规范'));
     const right = el('span', 'tree-right');
-    right.append(
-      el('span', 'muted-label', `${sg.synced_count}/${sg.count}`),
-      el('span', sg.drifted_count > 0 ? 'dot dot-warn' : 'dot dot-shared'),
-    );
+    if (sharedAlert) {
+      const badge = sharedAlert.broken_count > 0
+        ? '异常'
+        : sharedAlert.version_count >= 2
+          ? `${sharedAlert.version_count} 版本`
+          : '外改';
+      right.append(el('span', 'status-txt-warn', badge), el('span', 'dot dot-warn'));
+    } else {
+      right.append(
+        el('span', 'muted-label', `${sg.synced_count}/${sg.count}`),
+        el('span', sg.drifted_count > 0 ? 'dot dot-warn' : 'dot dot-shared'),
+      );
+    }
     btn.append(main, right);
     btn.addEventListener('click', () => {
       activeDocKey = 'agents';
@@ -182,7 +274,7 @@ export function renderLeftRail(team) {
   }));
 }
 
-function renderDocRevisions(revisions) {
+function renderDocRevisions(revisions, { isSharedHistory = false } = {}) {
   const list = byId('doc-revisions');
   byId('doc-rev-count').textContent = `${revisions.length} 条版本`;
   if (!revisions.length) {
@@ -200,16 +292,156 @@ function renderDocRevisions(revisions) {
     const right = el('div', 'insp-row-right');
     const viewBtn = el('button', 'btn-link', '预览');
     viewBtn.type = 'button';
-    viewBtn.addEventListener('click', () => openRevisionPreview(rev.id));
-    const rbBtn = el('button', 'btn-link', '回档');
-    rbBtn.type = 'button';
-    rbBtn.addEventListener('click', () => doRollback(rev.id));
-    right.append(viewBtn, rbBtn);
+    viewBtn.addEventListener('click', () => openRevisionPreview(rev.id, { isSharedHistory }));
+    right.append(viewBtn);
+    const snapRoot = activeView?.workspaceRoot || '';
+    const canRollback = !isSharedHistory && !activeView?.readOnly && Boolean(rev.workspace_root && snapRoot && rev.workspace_root === snapRoot);
+    if (canRollback) {
+      const rbBtn = el('button', 'btn-link', '回档');
+      rbBtn.type = 'button';
+      rbBtn.addEventListener('click', () => doRollback(rev.id));
+      right.append(rbBtn);
+    }
     top.append(left, right);
 
     const sub = el('div', 'muted-label', `${rev.note || '无备注'} · ${fmtTime(rev.created_at)}`);
     li.append(top, sub);
     return li;
+  }));
+}
+
+function renderSharedVersionsPanel(team, sg) {
+  const panel = byId('doc-shared-versions-panel');
+  const brokenBox = byId('shared-broken-box');
+  const listBox = byId('shared-versions-list');
+  const pairBar = byId('shared-pair-bar');
+  const adoptFooter = byId('shared-adopt-footer');
+  const ext = sg?.external || null;
+
+  const broken = ext?.broken_members || [];
+  const versions = ext?.versions || [];
+  const showMulti = Boolean(ext && (broken.length > 0 || versions.length >= 2));
+
+  panel.hidden = !showMulti;
+  if (!showMulti) {
+    brokenBox.replaceChildren();
+    listBox.replaceChildren();
+    return;
+  }
+
+  if (broken.length > 0) {
+    byId('shared-ext-title').textContent = `共享组存在 ${broken.length} 棵异常或待退组成员，请先处理单树后再采纳共享规范`;
+    brokenBox.hidden = false;
+    brokenBox.replaceChildren(...broken.map(m => {
+      const card = el('div', 'shared-version-card');
+      const top = el('div', 'shared-version-top');
+      const left = el('div', 'insp-row-left');
+      left.append(el('span', 'dot dot-warn'), el('strong', '', m.label), el('span', 'tag-soft tag-warn', m.state));
+      const jumpBtn = el('button', 'btn-ghost btn-sm', '去单树处理 →');
+      jumpBtn.type = 'button';
+      jumpBtn.addEventListener('click', () => {
+        activeDocKey = 'agents';
+        activeAgentsMode = 'worktree';
+        activeDocWorktree = m.worktree;
+        loadDocsStudio();
+      });
+      top.append(left, jumpBtn);
+      card.append(top, el('div', 'muted-label', m.reason || ''));
+      return card;
+    }));
+  } else {
+    byId('shared-ext-title').textContent = `共享规范存在 ${versions.length} 个不同版本，请比对后选择采纳版本`;
+    brokenBox.hidden = true;
+    brokenBox.replaceChildren();
+  }
+
+  if (versions.length >= 2) {
+    pairBar.hidden = false;
+    const opts = versions.map(v => [v.hash, `${v.id}（${v.worktree_labels.join('、')}）`]);
+    if (ext.baseline_hash && !versions.some(v => v.hash === ext.baseline_hash)) {
+      opts.push(['baseline', 'Hub 原共享基线']);
+    }
+    setSelectOptions(byId('shared-pair-left'), opts, opts[0][0]);
+    setSelectOptions(byId('shared-pair-right'), opts, opts[1][0]);
+  } else {
+    pairBar.hidden = true;
+  }
+
+  adoptFooter.hidden = broken.length > 0 || versions.length < 2;
+  byId('shared-adopt-commit').checked = false;
+
+  listBox.replaceChildren(...versions.map(v => {
+    const card = el('div', 'shared-version-card');
+    const top = el('div', 'shared-version-top');
+    const left = el('div', 'insp-row-left');
+    left.append(
+      el('strong', '', v.id),
+      el('span', 'muted-label', `${v.line_count} 行 · ${v.worktrees.length} 棵树`),
+    );
+    if (v.is_baseline) {
+      left.append(el('span', 'tag-soft', '原 Hub 基线'));
+    }
+
+    const actions = el('div', 'btn-group');
+    if (v.diff_from_baseline) {
+      const diffBtn = el('button', 'btn-ghost btn-sm', '与基线对比');
+      diffBtn.type = 'button';
+      diffBtn.addEventListener('click', () => {
+        openInlineDiff(`外改对比：Hub 共享基线 → ${v.id}`, v.diff_from_baseline, { isAgents: true });
+      });
+      actions.append(diffBtn);
+    }
+    const loadBtn = el('button', 'btn-ghost btn-sm', '载入编辑器');
+    loadBtn.type = 'button';
+    loadBtn.addEventListener('click', () => {
+      byId('doc-textarea').value = v.body || '';
+      switchInspector('sync');
+      toast(`已将 ${v.id} 载入编辑器，可在右侧勾选工作树后同步保存`);
+    });
+    actions.append(loadBtn);
+
+    if (broken.length === 0) {
+      const adoptBtn = el('button', 'btn-primary btn-sm', '采纳并同步全部共享树');
+      adoptBtn.type = 'button';
+      adoptBtn.addEventListener('click', async () => {
+        const snap = requireCommittedView(currentTeam());
+        if (!snap || snap.docKey !== 'agents' || snap.agentsMode !== 'shared') {
+          byId('doc-error').textContent = '文档视图尚未加载完成或已切换，请刷新后重试。';
+          return;
+        }
+        adoptBtn.disabled = true;
+        byId('doc-error').textContent = '';
+        try {
+          const allSharedWts = (snap.overview?.worktrees || []).filter(w => w.group === 'shared').map(w => w.relative);
+          const commitWts = byId('shared-adopt-commit').checked ? allSharedWts : [];
+          const res = await api('/control/doc', {
+            team_id: snap.teamId,
+            action: 'accept_shared_external',
+            mode: 'adopt_and_sync',
+            chosen_hash: v.hash,
+            expected_state: ext.expected_state,
+            commit_worktrees: commitWts,
+            note: byId('doc-note').value.trim(),
+          });
+          await refreshFn();
+          await loadDocsStudio();
+          const cs = formatCommitSummary(res.commits);
+          const msg = res.synced?.length
+            ? `已采纳 ${v.id} 并同步 ${res.synced.length} 棵分歧工作树`
+            : `已采纳 ${v.id}`;
+          toast(cs ? `${msg}（${cs}）` : msg);
+        } catch (err) {
+          handleError(err, byId('doc-error'));
+        } finally {
+          if (activeView && activeView.seq === snap.seq) adoptBtn.disabled = false;
+        }
+      });
+      actions.append(adoptBtn);
+    }
+
+    top.append(left, actions);
+    card.append(top, el('div', 'muted-label', `工作树：${v.worktree_labels.join('、')}`));
+    return card;
   }));
 }
 
@@ -234,6 +466,7 @@ function enterCreateSharedMode() {
   activeDocKey = 'agents';
   activeAgentsMode = 'create_shared';
   if (!wasCreate) {
+    createSharedDraftRootKey = '';
     const ta = byId('doc-textarea');
     if (ta) ta.value = '';
   }
@@ -251,8 +484,10 @@ function buildSyncInsertRow(wt) {
     el('span', wt.exists ? 'dot' : 'dot dot-hollow'),
     el('strong', '', wt.label),
   );
-  const isInvalidMarker = wt.shared_marker_state === 'invalid';
-  if (isInvalidMarker) {
+  const isBlockedMarker = ['invalid', 'symlink_readonly', 'link_escape', 'unreadable'].includes(wt.shared_marker_state);
+  if (wt.shared_marker_state === 'symlink_readonly') {
+    left.append(el('span', 'status-txt-warn', '只读链接'));
+  } else if (isBlockedMarker) {
     left.append(el('span', 'status-txt-warn', '标记异常'));
   } else if (wt.is_root) {
     left.append(el('span', 'tag-soft', '容器根'));
@@ -268,9 +503,9 @@ function buildSyncInsertRow(wt) {
   wCb.dataset.kind = 'insert';
   wCb.value = wt.relative;
   wCb.checked = false;
-  if (isInvalidMarker) {
+  if (isBlockedMarker) {
     wCb.disabled = true;
-    wLbl.title = wt.shared_marker_error || '存在异常共享标记，请先手工修复';
+    wLbl.title = wt.shared_marker_error || '当前工作树不可写，请先手工修复';
   }
   wLbl.append(wCb, el('span', '', '写'));
 
@@ -475,7 +710,7 @@ function readInspMatrix(container) {
 function syncAppendButton() {
   const sel = readInspMatrix(byId('append-wt-matrix'));
   const btn = byId('append-apply-btn');
-  btn.disabled = sel.write.length === 0;
+  btn.disabled = !activeView || sel.write.length === 0;
   btn.textContent = sel.write.length ? `添加到 ${sel.write.length} 棵` : '批量添加';
 }
 
@@ -542,18 +777,34 @@ function renderAppendInspector(scope = 'shared') {
 
 export async function loadDocsStudio() {
   const team = currentTeam();
-  if (!team) return;
+  if (!team) {
+    docLoadSeq += 1;
+    invalidateActiveView({ closeModals: true, clearBatch: true });
+    return;
+  }
   const reqSeq = ++docLoadSeq;
   const reqTeamId = team.id;
+  // Immediately invalidate the previous committed snapshot & disable write actions
+  // before awaiting overview/get so a slow or failed load can never submit stale drafts.
+  invalidateActiveView({ closeModals: true, clearBatch: true });
   byId('doc-error').textContent = '';
   try {
     const overview = await api('/control/doc', { team_id: reqTeamId, action: 'agents_overview' });
     if (reqSeq !== docLoadSeq || session.viewKind !== 'team' || session.selectedTeamId !== reqTeamId) return;
     agentsOverview = overview;
+    const ovRoot = overview.workspace_root || '';
+    const curRootKey = `${reqTeamId}|${ovRoot}`;
+    const rootChanged = Boolean(lastCommittedRootKey && lastCommittedRootKey !== curRootKey);
+    if (rootChanged) {
+      clearCrossRootInputs({ clearEditor: activeAgentsMode === 'create_shared' });
+      createSharedDraftRootKey = '';
+    }
     const sg = overview.shared_group || {};
+    const sgExt = sg.external || null;
     if (activeDocKey === 'agents' && activeAgentsMode === 'create_shared' && sg.count > 0) {
       activeAgentsMode = 'shared';
-    } else if (activeDocKey === 'agents' && activeAgentsMode === 'shared' && !sg.count) {
+      createSharedDraftRootKey = '';
+    } else if (activeDocKey === 'agents' && activeAgentsMode === 'shared' && !sg.count && !(sgExt?.broken_members?.length)) {
       activeAgentsMode = 'worktree';
       activeDocWorktree = overview.worktrees?.[0]?.relative || '';
     }
@@ -564,10 +815,28 @@ export async function loadDocsStudio() {
     closeInlineDiff();
 
     if (activeDocKey === 'agents' && activeAgentsMode === 'create_shared') {
+      if (createSharedDraftRootKey !== curRootKey) {
+        ta.value = '';
+        createSharedDraftRootKey = curRootKey;
+      }
+      lastCommittedRootKey = curRootKey;
+      activeView = {
+        seq: reqSeq,
+        teamId: reqTeamId,
+        teamWorkspace: team.workspace || '',
+        workspaceRoot: ovRoot,
+        docKey: 'agents',
+        agentsMode: 'create_shared',
+        worktree: '',
+        docData: null,
+        overview,
+        readOnly: false,
+      };
       currentDocData = null;
       renderLeftRail(currentTeam() || team);
       byId('doc-external-banner').hidden = true;
       byId('doc-drift-banner').hidden = true;
+      byId('doc-shared-versions-panel').hidden = true;
       byId('doc-reset-btn').hidden = true;
       byId('doc-single-commit-wrap').hidden = true;
       byId('doc-editor-title').textContent = '创建 AGENTS.md 共享区';
@@ -576,40 +845,33 @@ export async function loadDocsStudio() {
       byId('doc-path-hint').title = '保存时自动包裹 <!-- SHARED-START --> 与 <!-- SHARED-END -->';
       ta.placeholder = '输入主项目共享规范正文（无需手写 <!-- SHARED-START --> 标记）';
       byId('doc-save-btn').textContent = '创建并同步';
+      byId('doc-save-btn').disabled = false;
       renderSyncInspector();
       renderAppendInspector('all');
-      renderDocRevisions([]);
+      renderDocRevisions([], { isSharedHistory: true });
       switchInspector('sync');
       return;
     }
 
-    const fetchTarget = activeDocKey === 'agents'
-      ? (activeAgentsMode === 'shared' ? (sg.canonical_worktree || '') : activeDocWorktree)
-      : '';
-
-    const data = await api('/control/doc', {
-      team_id: reqTeamId,
-      action: 'get',
-      doc_key: activeDocKey,
-      worktree: fetchTarget,
-    });
-    if (reqSeq !== docLoadSeq || session.viewKind !== 'team' || session.selectedTeamId !== reqTeamId) return;
-    currentDocData = data;
-    renderLeftRail(currentTeam() || team);
-    ta.placeholder = '';
-
-    const showExternalBanner = Boolean(data.external_changed && !(activeDocKey === 'agents' && activeAgentsMode === 'shared'));
-    byId('doc-external-banner').hidden = !showExternalBanner;
-    if (showExternalBanner) {
-      const ed = data.external_diff;
-      byId('doc-external-text').textContent = ed
-        ? `磁盘有外部改动（+${ed.added} / -${ed.removed} 行）`
-        : '磁盘有外部改动';
-      byId('doc-toggle-ext-diff').hidden = !ed;
-    }
-
-    const canonicalLabel = sg.canonical_label || sg.canonical_worktree || '-';
     if (activeDocKey === 'agents' && activeAgentsMode === 'shared') {
+      lastCommittedRootKey = curRootKey;
+      createSharedDraftRootKey = '';
+      activeView = {
+        seq: reqSeq,
+        teamId: reqTeamId,
+        teamWorkspace: team.workspace || '',
+        workspaceRoot: ovRoot,
+        docKey: 'agents',
+        agentsMode: 'shared',
+        worktree: '',
+        docData: null,
+        overview,
+        readOnly: false,
+      };
+      currentDocData = null;
+      renderLeftRail(currentTeam() || team);
+      ta.placeholder = '';
+      const canonicalLabel = sg.canonical_label || sg.canonical_worktree || '-';
       byId('doc-editor-title').textContent = '主项目共享规范';
       byId('doc-editor-sub').textContent = `共享组 ${sg.count} 棵 · 基准 ${canonicalLabel}`;
       byId('doc-path-hint').textContent = '同步到已勾选工作区';
@@ -619,16 +881,103 @@ export async function loadDocsStudio() {
       byId('doc-drift-banner').hidden = true;
       byId('doc-single-commit-wrap').hidden = true;
       byId('doc-save-btn').textContent = '同步保存';
+      byId('doc-save-btn').disabled = false;
+
+      const singleSharedExt = Boolean(
+        sgExt && sgExt.has_external_change && !sgExt.broken_members?.length && sgExt.version_count === 1
+      );
+      byId('doc-external-banner').hidden = !singleSharedExt;
+      if (singleSharedExt) {
+        const v0 = sgExt.versions[0];
+        const diff = v0?.diff_from_baseline;
+        byId('doc-external-text').textContent = diff
+          ? `共享规范存在外部修改（${sg.count} 棵树已一致，+${diff.added} / -${diff.removed} 行）`
+          : `共享规范存在外部修改（${sg.count} 棵树已一致）`;
+        byId('doc-toggle-ext-diff').hidden = !diff;
+        const acceptBtn = byId('doc-accept-external-btn');
+        acceptBtn.disabled = false;
+        acceptBtn.textContent = '采纳磁盘版';
+      }
+      renderSharedVersionsPanel(currentTeam() || team, sg);
       renderSyncInspector();
       renderAppendInspector('shared');
-      renderDocRevisions(data.revisions || []);
+      renderDocRevisions(overview.shared_revisions || [], { isSharedHistory: true });
       switchInspector(activeInspector === 'similar' || activeInspector === 'append' ? activeInspector : 'sync');
-    } else if (activeDocKey === 'agents') {
-      const wtInfo = (overview.worktrees || []).find(w => w.relative === activeDocWorktree);
-      byId('doc-editor-title').textContent = wtInfo ? wtInfo.label : (activeDocWorktree || '总工作区');
-      byId('doc-editor-sub').textContent = data.has_shared_markers
-        ? `独立内容 · 已自动挂载共享规范 (${data.shared_line_count} 行)`
-        : (wtInfo?.group_label || '独立工作树');
+      return;
+    }
+
+    const fetchDocKey = activeDocKey;
+    const fetchTarget = fetchDocKey === 'agents' ? activeDocWorktree : '';
+    const data = await api('/control/doc', {
+      team_id: reqTeamId,
+      action: 'get',
+      doc_key: fetchDocKey,
+      worktree: fetchTarget,
+    });
+    if (reqSeq !== docLoadSeq || session.viewKind !== 'team' || session.selectedTeamId !== reqTeamId) return;
+    const docRoot = data.workspace_root || ovRoot;
+    if (ovRoot && data.workspace_root && ovRoot !== data.workspace_root) {
+      throw new Error('工作区路径在加载期间发生变化，请刷新页面后重试。');
+    }
+    const isReadOnly = Boolean(
+      data.read_only
+      || data.probe_state === 'symlink_readonly'
+      || data.probe_state === 'link_escape'
+      || data.probe_state === 'unreadable'
+    );
+    lastCommittedRootKey = `${reqTeamId}|${docRoot}`;
+    createSharedDraftRootKey = '';
+    activeView = {
+      seq: reqSeq,
+      teamId: reqTeamId,
+      teamWorkspace: team.workspace || '',
+      workspaceRoot: docRoot,
+      docKey: fetchDocKey,
+      agentsMode: fetchDocKey === 'agents' ? 'worktree' : 'role',
+      worktree: fetchTarget,
+      docData: data,
+      overview,
+      readOnly: isReadOnly,
+    };
+    currentDocData = data;
+    renderLeftRail(currentTeam() || team);
+    ta.placeholder = '';
+    byId('doc-shared-versions-panel').hidden = true;
+
+    const showExternalBanner = Boolean(data.external_changed);
+    byId('doc-external-banner').hidden = !showExternalBanner;
+    if (showExternalBanner) {
+      const ed = data.external_diff;
+      if (data.probe_state === 'deleted') {
+        byId('doc-external-text').textContent = '磁盘 AGENTS.md 已被删除';
+      } else if (
+        data.marker_state === 'invalid'
+        || data.probe_state === 'unreadable'
+        || data.probe_state === 'link_escape'
+        || data.probe_state === 'symlink_readonly'
+      ) {
+        byId('doc-external-text').textContent = data.marker_error || data.external_reason || '磁盘文档状态异常，请先修复';
+      } else {
+        byId('doc-external-text').textContent = ed
+          ? `磁盘有外部改动（+${ed.added} / -${ed.removed} 行）`
+          : (data.external_reason || '磁盘有外部改动');
+      }
+      byId('doc-toggle-ext-diff').hidden = !ed;
+      const acceptBtn = byId('doc-accept-external-btn');
+      const canAccept = fetchDocKey !== 'agents' || Boolean(data.can_accept_external);
+      acceptBtn.disabled = !canAccept;
+      acceptBtn.textContent = data.probe_state === 'deleted' ? '确认删除并退组' : '采纳磁盘版';
+    }
+
+    const canonicalLabel = sg.canonical_label || sg.canonical_worktree || '-';
+    if (fetchDocKey === 'agents') {
+      const wtInfo = (overview.worktrees || []).find(w => w.relative === fetchTarget);
+      byId('doc-editor-title').textContent = wtInfo ? wtInfo.label : (fetchTarget || '总工作区');
+      byId('doc-editor-sub').textContent = isReadOnly
+        ? '只读（受限或符号链接）'
+        : data.has_shared_markers
+          ? `独立内容 · 已自动挂载共享规范 (${data.shared_line_count} 行)`
+          : (wtInfo?.group_label || '独立工作树');
       byId('doc-path-hint').textContent = shortenPath(data.path, 36);
       byId('doc-path-hint').title = data.path;
       ta.value = data.has_shared_markers ? (data.independent_content || '') : (data.content || '');
@@ -639,12 +988,13 @@ export async function loadDocsStudio() {
         const di = wtInfo.drift_inline;
         byId('doc-drift-text').textContent = `共享规范与基准（${canonicalLabel}）有漂移（+${di.added} / -${di.removed} 行）`;
       }
-      byId('doc-single-commit-wrap').hidden = false;
+      byId('doc-single-commit-wrap').hidden = isReadOnly;
       byId('doc-single-commit').checked = false;
-      byId('doc-save-btn').textContent = '保存';
+      byId('doc-save-btn').textContent = isReadOnly ? '只读' : '保存';
+      byId('doc-save-btn').disabled = isReadOnly;
       renderSyncInspector();
       renderAppendInspector(sg.count ? 'shared' : 'all');
-      renderDocRevisions(data.revisions || []);
+      renderDocRevisions(data.revisions || [], { isSharedHistory: false });
       switchInspector(activeInspector === 'sync' ? 'history' : activeInspector);
     } else {
       byId('doc-editor-title').textContent = data.label;
@@ -653,14 +1003,19 @@ export async function loadDocsStudio() {
       byId('doc-path-hint').title = data.path;
       ta.value = data.content || '';
       byId('doc-reset-btn').hidden = !data.has_default || !data.is_override;
+      byId('doc-reset-btn').disabled = !data.has_default || !data.is_override;
       byId('doc-drift-banner').hidden = true;
       byId('doc-single-commit-wrap').hidden = true;
       byId('doc-save-btn').textContent = '保存';
-      renderDocRevisions(data.revisions || []);
+      byId('doc-save-btn').disabled = false;
+      renderDocRevisions(data.revisions || [], { isSharedHistory: false });
       switchInspector('history');
     }
   } catch (err) {
-    handleError(err, byId('doc-error'));
+    if (reqSeq === docLoadSeq) {
+      invalidateActiveView({ closeModals: true, clearBatch: true });
+      handleError(err, byId('doc-error'));
+    }
   }
 }
 
@@ -700,7 +1055,7 @@ function syncSimilarCommitChecks() {
   const selected = similarMatches.filter(m => checkedIds.has(m.id));
   const rmBtn = byId('similar-remove-btn');
   const verb = similarActionMode === 'replace' ? '替换' : '移除';
-  rmBtn.disabled = selected.length === 0;
+  rmBtn.disabled = !activeView || selected.length === 0;
   rmBtn.textContent = selected.length ? `${verb} ${selected.length} 条` : verb;
 
   const commitBox = byId('similar-commit-box');
@@ -765,8 +1120,8 @@ function renderSimilarResults(data) {
 }
 
 async function runSimilarSearch() {
-  const team = currentTeam();
-  if (!team) return;
+  const snap = requireCommittedView(currentTeam());
+  if (!snap) return;
   const query = byId('similar-query-input').value.trim();
   byId('similar-error').textContent = '';
   if (!query) {
@@ -777,23 +1132,24 @@ async function runSimilarSearch() {
   btn.disabled = true;
   try {
     const data = await api('/control/doc', {
-      team_id: team.id,
+      team_id: snap.teamId,
       action: 'search_similar',
       query,
       min_score: similarThreshold,
-      source_worktree: activeAgentsMode === 'worktree' ? activeDocWorktree : null,
+      source_worktree: snap.agentsMode === 'worktree' ? snap.worktree : null,
     });
+    if (!activeView || activeView.seq !== snap.seq) return;
     renderSimilarResults(data);
   } catch (err) {
-    handleError(err, byId('similar-error'));
+    if (activeView && activeView.seq === snap.seq) handleError(err, byId('similar-error'));
   } finally {
     btn.disabled = false;
   }
 }
 
 async function runAppendPreview() {
-  const team = currentTeam();
-  if (!team) return;
+  const snap = requireCommittedView(currentTeam());
+  if (!snap) return;
   const text = byId('append-text-input').value.trim();
   byId('append-error').textContent = '';
   if (!text) {
@@ -802,18 +1158,19 @@ async function runAppendPreview() {
   }
   const sel = readInspMatrix(byId('append-wt-matrix'));
   const commitSet = new Set(sel.commit);
-  const targets = sel.write.length ? sel.write : (agentsOverview?.worktrees || []).filter(w => w.exists).map(w => w.relative);
+  const targets = sel.write.length ? sel.write : (snap.overview?.worktrees || []).filter(w => w.exists).map(w => w.relative);
   const btn = byId('append-preview-btn');
   btn.disabled = true;
   try {
     const res = await api('/control/doc', {
-      team_id: team.id,
+      team_id: snap.teamId,
       action: 'preview_append',
       text,
       worktrees: targets,
       position: byId('append-position').value,
       section_heading: byId('append-section-select').value,
     });
+    if (!activeView || activeView.seq !== snap.seq) return;
     const matrix = byId('append-wt-matrix');
     matrix.replaceChildren(...(res.previews || []).map(p => buildAppendRow({
       worktree: p.worktree,
@@ -827,35 +1184,63 @@ async function runAppendPreview() {
     syncAppendButton();
     toast('已完成去重检测');
   } catch (err) {
-    handleError(err, byId('append-error'));
+    if (activeView && activeView.seq === snap.seq) handleError(err, byId('append-error'));
   } finally {
     btn.disabled = false;
   }
 }
 
-async function openRevisionPreview(revId) {
-  const team = currentTeam();
-  if (!team) return;
+async function openRevisionPreview(revId, { isSharedHistory = false } = {}) {
+  const snap = requireCommittedView(currentTeam());
+  if (!snap) return;
   try {
-    const rev = await api('/control/doc', { team_id: team.id, action: 'revision', revision_id: revId });
-    previewRevId = rev.id;
+    const rev = await api('/control/doc', { team_id: snap.teamId, action: 'revision', revision_id: revId });
+    if (!activeView || activeView.seq !== snap.seq) return;
+    previewRevMeta = {
+      seq: snap.seq,
+      teamId: snap.teamId,
+      workspaceRoot: snap.workspaceRoot,
+      revId: rev.id,
+      content: rev.content || '',
+      isSharedHistory,
+    };
+    const sameRoot = Boolean(rev.workspace_root && snap.workspaceRoot && rev.workspace_root === snap.workspaceRoot);
+    const canRollback = !isSharedHistory && !snap.readOnly && rev.doc_key !== 'agents_shared' && sameRoot;
     byId('rev-preview-title').textContent = `版本 #${rev.id}`;
-    byId('rev-preview-meta').textContent = `${REV_SOURCE[rev.source] || rev.source} · ${fmtTime(rev.created_at)} · ${rev.note || '无备注'}`;
-    byId('rev-preview-content').textContent = rev.content;
+    byId('rev-preview-meta').textContent = `${REV_SOURCE[rev.source] || rev.source} · ${fmtTime(rev.created_at)} · ${rev.note || '无备注'}${sameRoot ? '' : '（跨根或旧版历史，仅支持预览/载入编辑器）'}`;
+    byId('rev-preview-content').textContent = previewRevMeta.content;
+    byId('rev-rollback-confirm').hidden = !canRollback;
+    byId('rev-load-editor').hidden = !(isSharedHistory || !canRollback);
     byId('rev-preview-dialog').showModal();
   } catch (err) {
     handleError(err);
   }
 }
 
-async function doRollback(revId) {
-  const team = currentTeam();
-  if (!team) return;
+async function doRollback(revId, expectedMeta = null) {
+  const snap = requireCommittedView(currentTeam());
+  if (!snap || snap.readOnly) {
+    byId('doc-error').textContent = '文档视图尚未加载完成或已切换，请重新加载后再回档。';
+    return;
+  }
+  if (expectedMeta && (expectedMeta.seq !== snap.seq || expectedMeta.workspaceRoot !== snap.workspaceRoot || expectedMeta.teamId !== snap.teamId)) {
+    byId('doc-error').textContent = '工作区或文档已切换，该历史回档弹窗已失效，请重新打开。';
+    const dlg = byId('rev-preview-dialog');
+    if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close();
+    return;
+  }
   if (!confirm(`确认回档到版本 #${revId}？`)) return;
   try {
-    const autoCommit = activeDocKey === 'agents' && activeAgentsMode === 'worktree' && byId('doc-single-commit').checked;
-    await api('/control/doc', { team_id: team.id, action: 'rollback', revision_id: revId, auto_commit: autoCommit });
-    byId('rev-preview-dialog').close();
+    const autoCommit = snap.docKey === 'agents' && snap.agentsMode === 'worktree' && byId('doc-single-commit').checked;
+    await api('/control/doc', {
+      team_id: snap.teamId,
+      action: 'rollback',
+      revision_id: revId,
+      auto_commit: autoCommit,
+      expected_workspace_root: snap.workspaceRoot,
+    });
+    const dlg = byId('rev-preview-dialog');
+    if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close();
     await refreshFn();
     await loadDocsStudio();
     toast(`已回档至 #${revId}`);
@@ -896,10 +1281,13 @@ function readSyncTargets() {
   return { replaceTargets, insertTargets, commitWorktrees };
 }
 
-async function saveSharedFromStudio(triggerBtn) {
-  const team = currentTeam();
-  if (!team) return;
-  const isCreateMode = activeAgentsMode === 'create_shared';
+async function saveSharedFromStudio(triggerBtn, snap) {
+  const isCreateMode = snap.agentsMode === 'create_shared';
+  const expectedRootKey = `${snap.teamId}|${snap.workspaceRoot}`;
+  if (isCreateMode && createSharedDraftRootKey !== expectedRootKey) {
+    byId('doc-error').textContent = '工作区已变化，旧建组草稿已失效，请重新填写后再创建。';
+    return;
+  }
   const content = byId('doc-textarea').value;
   if (!content.trim()) {
     byId('doc-error').textContent = '请输入共享规范正文';
@@ -917,13 +1305,14 @@ async function saveSharedFromStudio(triggerBtn) {
   byId('sync-error').textContent = '';
   try {
     const res = await api('/control/doc', {
-      team_id: team.id,
+      team_id: snap.teamId,
       action: 'save_shared',
       content,
       target_worktrees: replaceTargets,
       insert_targets: insertTargets,
       commit_worktrees: commitWorktrees,
       note: byId('doc-note').value.trim(),
+      expected_workspace_root: snap.workspaceRoot,
     });
     if (isCreateMode) {
       activeAgentsMode = 'shared';
@@ -948,7 +1337,7 @@ async function saveSharedFromStudio(triggerBtn) {
   } catch (err) {
     handleError(err, byId('doc-error'));
   } finally {
-    triggerBtn.disabled = false;
+    if (activeView && activeView.seq === snap.seq) triggerBtn.disabled = false;
   }
 }
 
@@ -980,12 +1369,43 @@ export function initDocsStudioEvents({ refresh }) {
   byId('doc-reload-btn').addEventListener('click', () => loadDocsStudio());
 
   byId('doc-toggle-ext-diff').addEventListener('click', () => {
+    if (activeDocKey === 'agents' && activeAgentsMode === 'shared') {
+      const ext = agentsOverview?.shared_group?.external;
+      const v0 = ext?.versions?.[0];
+      if (v0?.diff_from_baseline) {
+        openInlineDiff('外改对比：Hub 共享基线 → 磁盘新版', v0.diff_from_baseline, { isAgents: true });
+      }
+      return;
+    }
     if (currentDocData?.external_diff) {
       openInlineDiff(
         `外改对比：Hub 基线 → 磁盘当前（${currentDocData.target || currentDocData.label}）`,
         currentDocData.external_diff,
         { isAgents: activeDocKey === 'agents' },
       );
+    }
+  });
+
+  byId('shared-pair-diff-btn').addEventListener('click', async () => {
+    const snap = requireCommittedView(currentTeam());
+    if (!snap) return;
+    const leftHash = byId('shared-pair-left').value;
+    const rightHash = byId('shared-pair-right').value;
+    if (!leftHash || !rightHash || leftHash === rightHash) {
+      toast('请选择两个不同的版本进行对比', 'warn');
+      return;
+    }
+    try {
+      const res = await api('/control/doc', {
+        team_id: snap.teamId,
+        action: 'diff_shared_versions',
+        left_hash: leftHash,
+        right_hash: rightHash,
+      });
+      if (!activeView || activeView.seq !== snap.seq) return;
+      openInlineDiff(`版本对比：${res.left_label} → ${res.right_label}`, res.diff, { isAgents: true });
+    } catch (err) {
+      handleError(err, byId('doc-error'));
     }
   });
 
@@ -999,51 +1419,84 @@ export function initDocsStudioEvents({ refresh }) {
   });
 
   byId('doc-accept-external-btn').addEventListener('click', async event => {
-    const team = currentTeam();
-    if (!team) return;
+    const snap = requireCommittedView(currentTeam());
+    if (!snap) {
+      byId('doc-error').textContent = '文档视图尚未加载完成或已切换，请刷新后重试。';
+      return;
+    }
     const btn = event.currentTarget;
     btn.disabled = true;
+    byId('doc-error').textContent = '';
     try {
-      await api('/control/doc', {
-        team_id: team.id, action: 'accept_external', doc_key: activeDocKey,
-        worktree: activeDocKey === 'agents' ? activeDocWorktree : '',
-      });
+      if (snap.docKey === 'agents' && snap.agentsMode === 'shared') {
+        const ext = snap.overview?.shared_group?.external;
+        const v0 = ext?.versions?.[0];
+        if (!ext || !v0) return;
+        await api('/control/doc', {
+          team_id: snap.teamId,
+          action: 'accept_shared_external',
+          mode: 'accept_only',
+          chosen_hash: v0.hash,
+          expected_state: ext.expected_state,
+        });
+      } else if (snap.docKey === 'agents') {
+        if (!snap.docData?.can_accept_external || !snap.docData?.expected_state) return;
+        await api('/control/doc', {
+          team_id: snap.teamId,
+          action: 'accept_external',
+          doc_key: 'agents',
+          worktree: snap.worktree,
+          expected_state: snap.docData.expected_state,
+        });
+      } else {
+        await api('/control/doc', {
+          team_id: snap.teamId,
+          action: 'accept_external',
+          doc_key: snap.docKey,
+          worktree: '',
+          expected_workspace_root: snap.workspaceRoot,
+        });
+      }
       await refreshFn();
       await loadDocsStudio();
       toast('已采纳磁盘版本');
     } catch (err) {
       handleError(err, byId('doc-error'));
     } finally {
-      btn.disabled = false;
+      if (activeView && activeView.seq === snap.seq) btn.disabled = false;
     }
   });
 
   byId('doc-save-btn').addEventListener('click', async event => {
-    const team = currentTeam();
-    if (!team) return;
+    const snap = requireCommittedView(currentTeam());
+    if (!snap || snap.readOnly) {
+      byId('doc-error').textContent = '文档视图尚未加载完成、为只读或已切换，请先重新加载。';
+      return;
+    }
     const btn = event.currentTarget;
-    if (activeDocKey === 'agents' && (activeAgentsMode === 'shared' || activeAgentsMode === 'create_shared')) {
-      await saveSharedFromStudio(btn);
+    if (snap.docKey === 'agents' && (snap.agentsMode === 'shared' || snap.agentsMode === 'create_shared')) {
+      await saveSharedFromStudio(btn, snap);
       return;
     }
     btn.disabled = true;
     byId('doc-error').textContent = '';
     try {
       const payload = {
-        team_id: team.id,
+        team_id: snap.teamId,
         action: 'save',
-        doc_key: activeDocKey,
-        worktree: activeDocKey === 'agents' ? activeDocWorktree : '',
+        doc_key: snap.docKey,
+        worktree: snap.docKey === 'agents' ? snap.worktree : '',
         content: byId('doc-textarea').value,
         note: byId('doc-note').value.trim(),
+        expected_workspace_root: snap.workspaceRoot,
       };
-      if (activeDocKey === 'agents') {
-        if (currentDocData?.has_shared_markers) {
+      if (snap.docKey === 'agents') {
+        if (snap.docData?.has_shared_markers) {
           payload.content_scope = 'independent';
         }
         if (byId('doc-single-commit').checked) {
           payload.auto_commit = true;
-          payload.commit_worktrees = [activeDocWorktree];
+          payload.commit_worktrees = [snap.worktree];
         }
       }
       const res = await api('/control/doc', payload);
@@ -1055,7 +1508,7 @@ export function initDocsStudioEvents({ refresh }) {
     } catch (err) {
       handleError(err, byId('doc-error'));
     } finally {
-      btn.disabled = false;
+      if (activeView && activeView.seq === snap.seq && !snap.readOnly) btn.disabled = false;
     }
   });
 
@@ -1109,25 +1562,42 @@ export function initDocsStudioEvents({ refresh }) {
   });
 
   byId('doc-reset-btn').addEventListener('click', async event => {
-    const team = currentTeam();
-    if (!team) return;
+    const snap = requireCommittedView(currentTeam());
+    if (!snap || snap.docKey === 'agents') {
+      byId('doc-error').textContent = '文档视图尚未加载完成或已切换，请刷新后重试。';
+      return;
+    }
     if (!confirm('确认恢复为 Hub 默认模板？')) return;
     const btn = event.currentTarget;
     btn.disabled = true;
     try {
-      await api('/control/doc', { team_id: team.id, action: 'reset', doc_key: activeDocKey });
+      await api('/control/doc', {
+        team_id: snap.teamId, action: 'reset', doc_key: snap.docKey,
+        expected_workspace_root: snap.workspaceRoot,
+      });
       await refreshFn();
       await loadDocsStudio();
       toast('已恢复默认');
     } catch (err) {
       handleError(err, byId('doc-error'));
     } finally {
-      btn.disabled = false;
+      if (activeView && activeView.seq === snap.seq) btn.disabled = false;
     }
   });
 
   byId('rev-rollback-confirm').addEventListener('click', () => {
-    if (previewRevId != null) doRollback(previewRevId);
+    if (previewRevMeta != null) doRollback(previewRevMeta.revId, previewRevMeta);
+  });
+
+  byId('rev-load-editor').addEventListener('click', () => {
+    const snap = requireCommittedView(currentTeam());
+    if (!previewRevMeta || !snap || previewRevMeta.seq !== snap.seq) {
+      byId('rev-preview-dialog').close();
+      return;
+    }
+    byId('doc-textarea').value = previewRevMeta.content || '';
+    byId('rev-preview-dialog').close();
+    toast('已将历史版本载入编辑器，确认后手动保存');
   });
 
   byId('similar-run-btn').addEventListener('click', runSimilarSearch);
@@ -1179,8 +1649,11 @@ export function initDocsStudioEvents({ refresh }) {
   });
 
   byId('similar-remove-btn').addEventListener('click', async event => {
-    const team = currentTeam();
-    if (!team) return;
+    const snap = requireCommittedView(currentTeam());
+    if (!snap) {
+      byId('similar-error').textContent = '文档视图尚未加载完成或已切换，请重新检索后再操作。';
+      return;
+    }
     const checkedIds = new Set(Array.from(byId('similar-results-list').querySelectorAll('input[data-match-id]:checked'), cb => cb.dataset.matchId));
     const items = similarMatches.filter(m => checkedIds.has(m.id)).map(m => ({
       worktree: m.worktree, start_offset: m.start_offset, end_offset: m.end_offset, expected_text: m.text,
@@ -1199,11 +1672,12 @@ export function initDocsStudioEvents({ refresh }) {
     byId('similar-error').textContent = '';
     try {
       const payload = {
-        team_id: team.id,
+        team_id: snap.teamId,
         action: isRep ? 'batch_replace' : 'batch_remove',
         items,
         commit_worktrees: commitWorktrees,
         note: byId('similar-remove-note').value.trim(),
+        expected_workspace_root: snap.workspaceRoot,
       };
       if (isRep) payload.replacement = replacement;
       const res = await api('/control/doc', payload);
@@ -1221,7 +1695,7 @@ export function initDocsStudioEvents({ refresh }) {
       }, 200);
     } catch (err) {
       handleError(err, byId('similar-error'));
-      btn.disabled = false;
+      if (activeView && activeView.seq === snap.seq) btn.disabled = false;
     }
   });
 
@@ -1233,8 +1707,11 @@ export function initDocsStudioEvents({ refresh }) {
   byId('append-preview-btn').addEventListener('click', runAppendPreview);
 
   byId('append-apply-btn').addEventListener('click', async event => {
-    const team = currentTeam();
-    if (!team) return;
+    const snap = requireCommittedView(currentTeam());
+    if (!snap) {
+      byId('append-error').textContent = '文档视图尚未加载完成或已切换，请刷新后再操作。';
+      return;
+    }
     const text = byId('append-text-input').value.trim();
     const sel = readInspMatrix(byId('append-wt-matrix'));
     byId('append-error').textContent = '';
@@ -1244,9 +1721,10 @@ export function initDocsStudioEvents({ refresh }) {
     btn.disabled = true;
     try {
       const res = await api('/control/doc', {
-        team_id: team.id, action: 'batch_append', text, worktrees: sel.write,
+        team_id: snap.teamId, action: 'batch_append', text, worktrees: sel.write,
         position: byId('append-position').value, section_heading: byId('append-section-select').value,
         commit_worktrees: sel.commit, note: byId('append-note').value.trim(),
+        expected_workspace_root: snap.workspaceRoot,
       });
       byId('append-text-input').value = '';
       byId('append-note').value = '';
@@ -1258,7 +1736,7 @@ export function initDocsStudioEvents({ refresh }) {
     } catch (err) {
       handleError(err, byId('append-error'));
     } finally {
-      btn.disabled = false;
+      if (activeView && activeView.seq === snap.seq) btn.disabled = false;
     }
   });
 }

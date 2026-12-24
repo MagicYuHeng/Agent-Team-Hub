@@ -1,7 +1,7 @@
 """Control-plane HTTP route handlers (/control/*)."""
 
 from codex_native import locate_thread
-from docs_store import detect_git_identity, inspect_worktree_ai
+from docs_store import detect_git_identity
 from server.global_access import configure_global_access
 from server.http_utils import required_text
 from teams import Conflict, is_non_structured, team_mode
@@ -45,94 +45,136 @@ def handle_control_doc(handler, body):
     team_id = body.get('team_id')
     if type(team_id) is not int:
         raise ValueError('请选择 Team。')
-    with handler.server.store.connect() as db:
-        doc_team = handler.server.store.teams.get(db, team_id)
-    if doc_team and is_non_structured(doc_team):
-        raise Conflict('无分工或单人 Team 不管理工作区规范文档。')
     action = body.get('action')
     docs = handler.server.store.docs
-    if action == 'get':
-        return docs.get_doc(team_id, required_text(body, 'doc_key', 32), body.get('worktree', '') or '')
-    if action == 'revision':
-        rev_id = body.get('revision_id')
-        if type(rev_id) is not int:
-            raise ValueError('请选择历史版本。')
-        return docs.get_revision(team_id, rev_id)
-    if action == 'save':
-        return docs.save_doc(
-            team_id,
-            required_text(body, 'doc_key', 32),
-            body.get('content', ''),
-            worktree=body.get('worktree', '') or '',
-            sync_worktrees=body.get('sync_worktrees'),
-            sync_mode=body.get('sync_mode', 'shared_if_marked'),
-            content_scope=body.get('content_scope', 'full') or 'full',
-            auto_commit=bool(body.get('auto_commit') or body.get('commit_worktrees')),
-            commit_worktrees=body.get('commit_worktrees'),
-            note=str(body.get('note', '') or '')[:120],
-        )
-    if action == 'reset':
-        return docs.reset_default(team_id, required_text(body, 'doc_key', 32))
-    if action == 'rollback':
-        rev_id = body.get('revision_id')
-        if type(rev_id) is not int:
-            raise ValueError('请选择历史版本。')
-        return docs.rollback(team_id, rev_id, auto_commit=bool(body.get('auto_commit')))
-    if action == 'accept_external':
-        return docs.accept_external(
-            team_id, required_text(body, 'doc_key', 32), body.get('worktree', '') or '')
-    if action == 'agents_overview':
-        return docs.agents_overview(team_id)
-    if action == 'save_shared':
-        return docs.save_shared_block(
-            team_id,
-            body.get('content', ''),
-            body.get('target_worktrees') or [],
-            commit_worktrees=body.get('commit_worktrees') or [],
-            note=str(body.get('note', '') or '')[:120],
-            insert_targets=body.get('insert_targets') or [],
-        )
-    if action == 'search_similar':
-        return docs.find_similar_clauses(
-            team_id,
-            body.get('query', ''),
-            min_score=body.get('min_score', 0.55),
-            source_worktree=body.get('source_worktree'),
-        )
-    if action == 'batch_remove':
-        return docs.batch_remove_clauses(
-            team_id,
-            body.get('items') or [],
-            commit_worktrees=body.get('commit_worktrees') or [],
-            note=str(body.get('note', '') or '')[:120],
-        )
-    if action == 'batch_replace':
-        return docs.batch_replace_clauses(
-            team_id,
-            body.get('items') or [],
-            body.get('replacement', ''),
-            commit_worktrees=body.get('commit_worktrees') or [],
-            note=str(body.get('note', '') or '')[:120],
-        )
-    if action == 'preview_append':
-        return docs.preview_batch_append(
-            team_id,
-            body.get('text', ''),
-            body.get('worktrees') or [],
-            position=body.get('position', 'before_shared') or 'before_shared',
-            section_heading=body.get('section_heading', '') or '',
-        )
-    if action == 'batch_append':
-        return docs.batch_append(
-            team_id,
-            body.get('text', ''),
-            body.get('worktrees') or [],
-            position=body.get('position', 'before_shared') or 'before_shared',
-            section_heading=body.get('section_heading', '') or '',
-            commit_worktrees=body.get('commit_worktrees') or [],
-            note=str(body.get('note', '') or '')[:120],
-        )
-    raise ValueError('未知文档操作。')
+    write_actions = {
+        'save', 'reset', 'rollback', 'accept_external', 'accept_shared_external',
+        'save_shared', 'batch_remove', 'batch_replace', 'batch_append',
+    }
+
+    def run_doc_action():
+        with handler.server.store.connect() as db:
+            doc_team = handler.server.store.teams.get(db, team_id)
+        if doc_team and is_non_structured(doc_team):
+            raise Conflict('无分工或单人 Team 不管理工作区规范文档。')
+        exp_ws = body.get('expected_workspace_root')
+        if action == 'get':
+            return docs.get_doc(team_id, required_text(body, 'doc_key', 32), body.get('worktree', '') or '')
+        if action == 'revision':
+            rev_id = body.get('revision_id')
+            if type(rev_id) is not int:
+                raise ValueError('请选择历史版本。')
+            return docs.get_revision(team_id, rev_id)
+        if action == 'save':
+            return docs.save_doc(
+                team_id,
+                required_text(body, 'doc_key', 32),
+                body.get('content', ''),
+                worktree=body.get('worktree', '') or '',
+                sync_worktrees=body.get('sync_worktrees'),
+                sync_mode=body.get('sync_mode', 'shared_if_marked'),
+                content_scope=body.get('content_scope', 'full') or 'full',
+                auto_commit=bool(body.get('auto_commit') or body.get('commit_worktrees')),
+                commit_worktrees=body.get('commit_worktrees'),
+                note=str(body.get('note', '') or '')[:120],
+                expected_workspace_root=exp_ws,
+            )
+        if action == 'reset':
+            return docs.reset_default(
+                team_id, required_text(body, 'doc_key', 32), expected_workspace_root=exp_ws,
+            )
+        if action == 'rollback':
+            rev_id = body.get('revision_id')
+            if type(rev_id) is not int:
+                raise ValueError('请选择历史版本。')
+            return docs.rollback(
+                team_id, rev_id, auto_commit=bool(body.get('auto_commit')),
+                expected_workspace_root=exp_ws,
+            )
+        if action == 'accept_external':
+            return docs.accept_external(
+                team_id,
+                required_text(body, 'doc_key', 32),
+                body.get('worktree', '') or '',
+                expected_state=body.get('expected_state'),
+                expected_workspace_root=exp_ws,
+            )
+        if action == 'accept_shared_external':
+            return docs.accept_shared_external(
+                team_id,
+                body.get('mode', ''),
+                body.get('chosen_hash', ''),
+                body.get('expected_state'),
+                commit_worktrees=body.get('commit_worktrees') or [],
+                note=str(body.get('note', '') or '')[:120],
+            )
+        if action == 'diff_shared_versions':
+            return docs.diff_shared_versions(
+                team_id,
+                body.get('left_hash', ''),
+                body.get('right_hash', ''),
+            )
+        if action == 'agents_overview':
+            return docs.agents_overview(team_id)
+        if action == 'save_shared':
+            return docs.save_shared_block(
+                team_id,
+                body.get('content', ''),
+                body.get('target_worktrees') or [],
+                commit_worktrees=body.get('commit_worktrees') or [],
+                note=str(body.get('note', '') or '')[:120],
+                insert_targets=body.get('insert_targets') or [],
+                expected_workspace_root=exp_ws,
+            )
+        if action == 'search_similar':
+            return docs.find_similar_clauses(
+                team_id,
+                body.get('query', ''),
+                min_score=body.get('min_score', 0.55),
+                source_worktree=body.get('source_worktree'),
+            )
+        if action == 'batch_remove':
+            return docs.batch_remove_clauses(
+                team_id,
+                body.get('items') or [],
+                commit_worktrees=body.get('commit_worktrees') or [],
+                note=str(body.get('note', '') or '')[:120],
+                expected_workspace_root=exp_ws,
+            )
+        if action == 'batch_replace':
+            return docs.batch_replace_clauses(
+                team_id,
+                body.get('items') or [],
+                body.get('replacement', ''),
+                commit_worktrees=body.get('commit_worktrees') or [],
+                note=str(body.get('note', '') or '')[:120],
+                expected_workspace_root=exp_ws,
+            )
+        if action == 'preview_append':
+            return docs.preview_batch_append(
+                team_id,
+                body.get('text', ''),
+                body.get('worktrees') or [],
+                position=body.get('position', 'before_shared') or 'before_shared',
+                section_heading=body.get('section_heading', '') or '',
+            )
+        if action == 'batch_append':
+            return docs.batch_append(
+                team_id,
+                body.get('text', ''),
+                body.get('worktrees') or [],
+                position=body.get('position', 'before_shared') or 'before_shared',
+                section_heading=body.get('section_heading', '') or '',
+                commit_worktrees=body.get('commit_worktrees') or [],
+                note=str(body.get('note', '') or '')[:120],
+                expected_workspace_root=exp_ws,
+            )
+        raise ValueError('未知文档操作。')
+
+    if action in write_actions:
+        with handler.server.workspace_lock:
+            return run_doc_action()
+    return run_doc_action()
 
 
 def handle_control_post(handler):
@@ -240,17 +282,42 @@ def handle_control_post(handler):
             worktrees = store.projects.worktree_status(db, team, worktrees=raw_wt)
         handler.respond(200, {'worktrees': worktrees})
         return True
-    if path == '/control/worktree-ai':
+    if path == '/control/worktree-overview':
         body = handler.read_json()
         team_id = body.get('team_id')
         if type(team_id) is not int:
             raise ValueError('请选择 Team。')
-        with store.connect() as db:
-            team = store.teams.get(db, team_id)
-            if not team:
-                raise Conflict('该 Team 不可用。')
-            workspace = team['workspace']
-        result = inspect_worktree_ai(workspace, body.get('worktree', '') or '', body.get('log_path'))
+        result = store.docs.get_worktree_overview(
+            team_id,
+            body.get('worktree', '') or '',
+            sort=body.get('sort', 'mtime') or 'mtime',
+            read_target=body.get('read_target'),
+            commit_sha=body.get('commit_sha'),
+        )
+        handler.respond(200, result)
+        return True
+    if path == '/control/worktree-view':
+        body = handler.read_json()
+        team_id = body.get('team_id')
+        if type(team_id) is not int:
+            raise ValueError('请选择 Team。')
+        action = (body.get('action') or 'save').strip()
+        if action == 'save':
+            result = store.docs.save_worktree_view(
+                team_id,
+                body.get('worktree', '') or '',
+                {
+                    'mode': body.get('mode', 'none'),
+                    'status_file': body.get('status_file', ''),
+                    'records_dirs': body.get('records_dirs') or [],
+                    'doc_links': body.get('doc_links') or [],
+                },
+                copy_to=body.get('copy_to'),
+            )
+        elif action == 'reset':
+            result = store.docs.reset_worktree_view(team_id, body.get('worktree', '') or '')
+        else:
+            raise ValueError('未知工作树视图配置操作。')
         handler.respond(200, result)
         return True
     if path == '/control/message/cancel':
@@ -288,8 +355,8 @@ def handle_control_post(handler):
     if path == '/control/doc':
         body = handler.read_json()
         result = handle_control_doc(handler, body)
-        if body.get('action') in ('save', 'reset', 'rollback', 'accept_external', 'save_shared',
-                                  'batch_remove', 'batch_replace', 'batch_append'):
+        if body.get('action') in ('save', 'reset', 'rollback', 'accept_external', 'accept_shared_external',
+                                  'save_shared', 'batch_remove', 'batch_replace', 'batch_append'):
             store.invalidate_team_cache(body.get('team_id'))
         handler.respond(200, result)
         return True

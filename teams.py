@@ -750,8 +750,12 @@ class Teams:
                         'SELECT 1 FROM project_deployments WHERE team_id=?', (team_id,)).fetchone():
                     raise Conflict('请先撤销当前工作区的 Hook 配置，再更换工作区。')
                 if workspace != team['workspace'] or self.view(team)['roles'] != PRODUCT_ROLES | selected_roles:
+                    ws_changed = workspace != (team['workspace'] or '')
                     db.execute('UPDATE teams SET workspace=?,roles=? WHERE id=?',
                                (workspace, json.dumps(selected_roles), team_id))
+                    if ws_changed and db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_baselines'").fetchone():
+                        db.execute('DELETE FROM doc_baselines WHERE team_id=?', (team_id,))
                     self.bump(db, team_id)
             elif action == 'archive_check':
                 if mode == 'solo':

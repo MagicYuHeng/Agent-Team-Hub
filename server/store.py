@@ -72,6 +72,9 @@ class TaskStore:
                 for key in list(self._worktree_cache):
                     if key[0] == team_id:
                         self._worktree_cache.pop(key, None)
+                for key in list(self._file_hash_cache):
+                    if isinstance(key, tuple) and key and key[0] == team_id:
+                        self._file_hash_cache.pop(key, None)
 
     def invalidate_global_access_cache(self):
         with self._cache_lock:

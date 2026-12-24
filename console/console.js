@@ -203,9 +203,20 @@ function renderExternalAlerts(alerts) {
   const items = el('div', 'alert-bar-items');
   items.append(el('strong', '', '外部改动：'));
   for (const a of alerts) {
-    const label = a.doc_key === 'agents'
-      ? `${a.team_name} · ${a.target || '总工作区'}`
-      : `${a.team_name} · ${a.doc_label}`;
+    let label;
+    if (a.doc_key === 'agents_shared') {
+      if (a.broken_count > 0) {
+        label = `${a.team_name} · ★ 主项目共享规范（${a.broken_count} 棵成员异常）`;
+      } else if (a.version_count >= 2) {
+        label = `${a.team_name} · ★ 主项目共享规范（存在 ${a.version_count} 个不同版本 · ${a.shared_count} 棵树）`;
+      } else {
+        label = `${a.team_name} · ★ 主项目共享规范（外部修改 · ${a.shared_count} 棵树）`;
+      }
+    } else if (a.doc_key === 'agents') {
+      label = `${a.team_name} · ${a.target || '总工作区'}`;
+    } else {
+      label = `${a.team_name} · ${a.doc_label}`;
+    }
     const btn = el('button', 'alert-jump', `${label} →`);
     btn.type = 'button';
     btn.addEventListener('click', () => {
@@ -321,6 +332,19 @@ function openCreateTeamDialog(initialMode = 'structured') {
   byId('new-team-name').focus();
 }
 
+let renamingTeamId = null;
+
+function openRenameTeamDialog(team) {
+  if (!team) return;
+  renamingTeamId = team.id;
+  byId('rename-team-error').textContent = '';
+  const input = byId('rename-team-name');
+  input.value = team.name || '';
+  byId('rename-team-dialog').showModal();
+  input.focus();
+  input.select();
+}
+
 async function runArchiveCurrentTeam(btn) {
   const team = currentTeam();
   if (!team) return;
@@ -391,6 +415,32 @@ function bindGlobalEvents() {
   byId('empty-create-structured').addEventListener('click', () => openCreateTeamDialog('structured'));
   byId('empty-create-peer').addEventListener('click', () => openCreateTeamDialog('peer'));
   byId('empty-create-group').addEventListener('click', () => openCreateGroupDialog(null));
+  byId('team-rename-btn').addEventListener('click', () => {
+    const team = currentTeam();
+    if (team) openRenameTeamDialog(team);
+  });
+
+  byId('rename-team-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!renamingTeamId) return;
+    const btn = event.submitter;
+    btn.disabled = true;
+    byId('rename-team-error').textContent = '';
+    try {
+      await api('/control/team', {
+        action: 'rename',
+        team_id: renamingTeamId,
+        name: byId('rename-team-name').value,
+      });
+      byId('rename-team-dialog').close();
+      await refresh(true);
+      toast('Team 名称已更新');
+    } catch (err) {
+      handleError(err, byId('rename-team-error'));
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   byId('create-team-form').addEventListener('submit', async event => {
     event.preventDefault();

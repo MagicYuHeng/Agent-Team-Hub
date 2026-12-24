@@ -376,7 +376,7 @@ class CrossGroupsAndConsoleTest(HubTestCase):
             def slow_discover(ws):
                 entered.set()
                 release.wait(timeout=4)
-                return [{'path': str(repo), 'relative': '', 'branch': 'stale', 'is_root': True, 'has_ai': False}]
+                return [{'path': str(repo), 'relative': '', 'branch': 'stale', 'is_root': True}]
 
             with patch('server.store.discover_worktrees', side_effect=slow_discover):
                 t_slow = threading.Thread(target=lambda: self.store.get_cached_worktrees(tid, str(repo)))
@@ -720,6 +720,36 @@ class CrossGroupsAndConsoleTest(HubTestCase):
         )
         cmds_after_remove = [g['hooks'][0]['command'] for g in settings['hooks']['PreToolUse']]
         self.assertEqual(cmds_after_remove, [other_cmd, rel_cmd])
+
+    def test_team_rename_and_switcher_single_line_badge_assets(self):
+        # 1. Structured and peer teams can be renamed, updating both /control teams and cross-group views; solo rejects 409.
+        tid_s, _ = self.team('Old-Structured')
+        tid_p = self.api('/control/team', {'action': 'create', 'mode': 'peer', 'name': 'Old-Peer'})['team_id']
+        gid = self.api('/control/cross-group', {'action': 'create', 'name': 'Rename-Group'})['group_id']
+        self.api('/control/cross-group', {'action': 'add_team', 'group_id': gid, 'team_id': tid_s})
+        solo = self.api('/control/cross-group', {
+            'action': 'add_solo_member', 'group_id': gid, 'name': 'solo-x', 'product': 'antigravity',
+        })
+
+        self.api('/control/team', {'action': 'rename', 'team_id': tid_s, 'name': 'New-Structured'})
+        self.api('/control/team', {'action': 'rename', 'team_id': tid_p, 'name': 'New-Peer'})
+        self.api('/control/team', {'action': 'rename', 'team_id': solo['team_id'], 'name': 'Blocked'}, 409)
+
+        ctrl = self.api('/control')
+        by_id = {t['id']: t['name'] for t in ctrl['teams']}
+        self.assertEqual(by_id[tid_s], 'New-Structured')
+        self.assertEqual(by_id[tid_p], 'New-Peer')
+        grp = next(g for g in ctrl['cross_groups'] if g['id'] == gid)
+        self.assertIn('New-Structured', [t['name'] for t in grp['teams']])
+
+        # 2. Console assets expose Team rename dialog/button and enforce single-line switcher pill badges.
+        from urllib.request import urlopen
+        html = urlopen(f'http://127.0.0.1:{self.server.server_port}/manage', timeout=5).read().decode('utf-8')
+        css = urlopen(f'http://127.0.0.1:{self.server.server_port}/manage/console.css', timeout=5).read().decode('utf-8')
+        self.assertIn('id="team-rename-btn"', html)
+        self.assertIn('id="rename-team-dialog"', html)
+        self.assertIn('.switcher-trigger .tag-soft', css)
+        self.assertIn('white-space: nowrap;', css)
 
 
 if __name__ == '__main__':
